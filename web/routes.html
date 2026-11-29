@@ -554,7 +554,6 @@
         <a href="/" class="brand">
             <span class="brand-icon">⛰️</span>
             <span>talus</span>
-            <span class="brand-badge">Local Telemetry</span>
         </a>
         <nav>
             <a href="/" class="nav-link">Volume</a>
@@ -586,8 +585,11 @@
 
             <div class="form-group">
                 <label for="startCoords">Start / Finish Coordinates (lat, lon)</label>
-                <input type="text" id="startCoords" class="form-control" placeholder="e.g. 40.0150, -105.2705">
-                <div class="hint">Click anywhere on the map or pick a frequent start below.</div>
+                <div style="display:flex; gap:0.45rem;">
+                    <input type="text" id="startCoords" class="form-control" placeholder="e.g. 40.0150, -105.2705" onchange="syncStartFromInput()">
+                    <button type="button" id="btnPickMap" class="btn btn-secondary btn-sm" style="white-space:nowrap;" onclick="toggleMapPickMode()">📍 Pick</button>
+                </div>
+                <div class="hint">Pick a frequent start below, enter coordinates, or click <strong>📍 Pick</strong> to place on the map.</div>
                 <div id="frequentStarts" class="starts-list"></div>
             </div>
 
@@ -671,7 +673,7 @@
         <div class="right-col">
             <div class="card map-card">
                 <div class="map-toolbar">
-                    <span id="mapInfo">Click on the map to set your start/finish point.</span>
+                    <span id="mapInfo">Drag or zoom freely. Click <strong>📍 Pick</strong> on the left to move the start/finish pin.</span>
                     <div class="map-toggles">
                         <label><input type="checkbox" id="toggleAllRoutes" checked onchange="renderMapRoutes()"> Show all 5 routes</label>
                         <label><input type="checkbox" id="toggleNetwork" onchange="renderNetworkLayer()"> Trail network</label>
@@ -714,6 +716,7 @@ let currentOutput = null;
 let selectedRank = 1;
 let elevChart = null;
 let pollTimer = null;
+let mapPickMode = false;
 
 function initMap() {
     map = L.map('routeMap').setView([39.8283, -98.5795], 4);
@@ -731,8 +734,39 @@ function initMap() {
     networkLayerGroup = L.layerGroup();
 
     map.on('click', function(e) {
+        if (!mapPickMode) return;
         setStartPoint(e.latlng.lat, e.latlng.lng, false);
+        setMapPickMode(false);
     });
+}
+
+function toggleMapPickMode() {
+    setMapPickMode(!mapPickMode);
+}
+
+function setMapPickMode(enabled) {
+    mapPickMode = enabled;
+    const btn = document.getElementById('btnPickMap');
+    const mapEl = document.getElementById('routeMap');
+    const info = document.getElementById('mapInfo');
+    if (mapPickMode) {
+        btn.className = 'btn btn-sm';
+        btn.innerText = 'Cancel';
+        mapEl.style.cursor = 'crosshair';
+        info.innerHTML = '<strong style="color:var(--primary);">Pick mode active:</strong> click once on the map to set your start/finish pin.';
+    } else {
+        btn.className = 'btn btn-secondary btn-sm';
+        btn.innerText = '📍 Pick';
+        mapEl.style.cursor = '';
+        info.innerHTML = 'Drag or zoom freely. Click <strong>📍 Pick</strong> on the left to move the start/finish pin.';
+    }
+}
+
+function syncStartFromInput() {
+    const coords = parseStartCoords();
+    if (coords) {
+        setStartPoint(coords.lat, coords.lon, true);
+    }
 }
 
 function setStartPoint(lat, lon, panMap) {

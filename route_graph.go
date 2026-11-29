@@ -352,6 +352,14 @@ type edgeDeltaAccum struct {
 	deltas   []float64 // canonical delta (alt(b) - alt(a)), capped for memory
 }
 
+type fineStepSample struct {
+	cell    gridKey
+	distM   float32
+	altM    float32
+	hasAlt  bool
+	isBreak bool
+}
+
 type historicalLoopTrace struct {
 	gainM float64
 	cells []gridKey
@@ -362,6 +370,7 @@ type activityGridExtract struct {
 	cells      map[gridKey]cellAccum
 	edgeDeltas map[gridEdgeKey]float64 // canonical grade (dEle / dist)
 	edgeHasEle map[gridEdgeKey]bool
+	samples    []fineStepSample     // compact trace at fine-cell transitions for exact super-edge metrics
 	loopTrace  *historicalLoopTrace // non-nil if activity starts and ends near origin
 }
 
@@ -511,6 +520,7 @@ func BuildTrailGraph(ctx context.Context, dataDir string, req RouteBuildRequest,
 
 	globalCells := make(map[gridKey]*cellAccum, 4096)
 	globalEdges := make(map[gridEdgeKey]*edgeDeltaAccum, 8192)
+	var activitySamples [][]fineStepSample
 	var loopTraces []*historicalLoopTrace
 	activitiesUsed := 0
 
@@ -519,6 +529,9 @@ func BuildTrailGraph(ctx context.Context, dataDir string, req RouteBuildRequest,
 			return nil, ctx.Err()
 		}
 		activitiesUsed++
+		if len(ext.samples) >= 2 {
+			activitySamples = append(activitySamples, ext.samples)
+		}
 		if ext.loopTrace != nil {
 			loopTraces = append(loopTraces, ext.loopTrace)
 		}
@@ -571,7 +584,7 @@ func BuildTrailGraph(ctx context.Context, dataDir string, req RouteBuildRequest,
 
 	// Pass 2: Traffic-ordered spatial merging of fine cells within SnapRadiusM to collapse parallel GPS braids
 	// into a single clean 1-cell-wide trail spine!
-	graph, err := buildCleanTrailGraph(proj, globalCells, globalEdges, loopTraces, req.SnapRadiusM, req.MinRuns)
+	graph, err := buildCleanTrailGraph(proj, globalCells, globalEdges, activitySamples, loopTraces, req.SnapRadiusM, req.MinRuns)
 	if err != nil {
 		return nil, err
 	}
@@ -645,6 +658,7 @@ func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize flo
 		cells:      make(map[gridKey]cellAccum, 128),
 		edgeDeltas: make(map[gridEdgeKey]float64, 128),
 		edgeHasEle: make(map[gridEdgeKey]bool, 128),
+		samples:    make([]fineStepSample, 0, 256),
 	}
 
 	// Check if this activity is a home-start loop (starts & ends within 600m of origin)
@@ -658,6 +672,7 @@ func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize flo
 
 	var prevKey gridKey
 	var prevX, prevY, prevAlt float64
+	cumDistM := 0.0
 	hasPrev := false
 
 	const maxStepJumpM = 150.0
@@ -666,6 +681,9 @@ func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize flo
 	for i, pt := range latlng {
 		x, y := proj.toXY(pt[0], pt[1])
 		if x*x+y*y > maxRadiusSq {
+			if hasPrev && len(ext.samples) > 0 && !ext.samples[len(ext.samples)-1].isBreak {
+				ext.samples = append(ext.samples, fineStepSample{isBreak: true})
+			}
 			hasPrev = false
 			isHomeLoop = false
 			continue
@@ -684,7 +702,8 @@ func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize flo
 		acc.sumY += y
 		acc.count++
 		curAlt := 0.0
-		if hasAlt && !math.IsNaN(smoothAlts[i]) {
+		curHasAlt := hasAlt && !math.IsNaN(smoothAlts[i])
+		if curHasAlt {
 			curAlt = smoothAlts[i]
 			acc.sumAlt += curAlt
 			acc.altCnt++
@@ -693,23 +712,48 @@ func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize flo
 
 		if hasPrev {
 			dist := math.Hypot(x-prevX, y-prevY)
-			if dist <= maxStepJumpM && gk != prevKey {
-				ek, forward := makeGridEdgeKey(prevKey, gk)
-				if _, exists := ext.edgeDeltas[ek]; !exists {
-					ext.edgeDeltas[ek] = 0
-					if hasAlt && !math.IsNaN(curAlt) && !math.IsNaN(prevAlt) && dist >= 3.0 {
-						grade := (curAlt - prevAlt) / dist
-						// Reject implausible elevation spikes (>45% sustained grade)
-						if math.Abs(grade) <= maxPlausibleGrade {
-							if !forward {
-								grade = -grade
+			if dist > maxStepJumpM {
+				if len(ext.samples) > 0 && !ext.samples[len(ext.samples)-1].isBreak {
+					ext.samples = append(ext.samples, fineStepSample{isBreak: true})
+				}
+				ext.samples = append(ext.samples, fineStepSample{
+					cell:   gk,
+					distM:  float32(cumDistM),
+					altM:   float32(curAlt),
+					hasAlt: curHasAlt,
+				})
+			} else {
+				cumDistM += dist
+				if gk != prevKey {
+					ext.samples = append(ext.samples, fineStepSample{
+						cell:   gk,
+						distM:  float32(cumDistM),
+						altM:   float32(curAlt),
+						hasAlt: curHasAlt,
+					})
+					ek, forward := makeGridEdgeKey(prevKey, gk)
+					if _, exists := ext.edgeDeltas[ek]; !exists {
+						ext.edgeDeltas[ek] = 0
+						if curHasAlt && !math.IsNaN(prevAlt) && dist >= 3.0 {
+							grade := (curAlt - prevAlt) / dist
+							if math.Abs(grade) <= maxPlausibleGrade {
+								if !forward {
+									grade = -grade
+								}
+								ext.edgeDeltas[ek] = grade
+								ext.edgeHasEle[ek] = true
 							}
-							ext.edgeDeltas[ek] = grade
-							ext.edgeHasEle[ek] = true
 						}
 					}
 				}
 			}
+		} else {
+			ext.samples = append(ext.samples, fineStepSample{
+				cell:   gk,
+				distM:  float32(cumDistM),
+				altM:   float32(curAlt),
+				hasAlt: curHasAlt,
+			})
 		}
 
 		prevKey = gk
@@ -812,6 +856,7 @@ func buildCleanTrailGraph(
 	proj localProj,
 	globalCells map[gridKey]*cellAccum,
 	globalEdges map[gridEdgeKey]*edgeDeltaAccum,
+	activitySamples [][]fineStepSample,
 	loopTraces []*historicalLoopTrace,
 	snapRadiusM float64,
 	minRuns int,
@@ -921,8 +966,12 @@ func buildCleanTrailGraph(
 
 	// 3. Remap fine edges onto super-nodes, summing run counts and aggregating relative elevation deltas
 	type superEdgeData struct {
-		runCount int
-		deltas   []float64 // canonical delta (v - u) where u < v
+		runCount  int
+		deltas    []float64 // fallback canonical grade (v - u)
+		dists     []float64 // actual traced trail distances between super-nodes u and v
+		gainsUV   []float64 // observed climb going u -> v (u < v)
+		gainsVU   []float64 // observed climb going v -> u (i.e. descent going u -> v)
+		netDeltas []float64 // observed net elevation change (alt(v) - alt(u))
 	}
 	sEdges := make(map[superEdgeKey]*superEdgeData, len(globalEdges)/2)
 
@@ -947,6 +996,91 @@ func buildCleanTrailGraph(
 				sed.deltas = append(sed.deltas, d)
 			} else {
 				sed.deltas = append(sed.deltas, -d)
+			}
+		}
+	}
+
+	// 3b. Walk each activity's fine-cell transition samples through cellToSuper to record
+	// exact per-activity actual trail distance, climb, descent, and net elevation change
+	// directly between consecutive super-nodes (preserving winding sinuosity & rolling vert!).
+	for _, samples := range activitySamples {
+		prevSID := -1
+		prevDist := 0.0
+		prevAlt := 0.0
+		prevHasAlt := false
+		// Track internal fine-step altitudes between consecutive super-nodes
+		subAlts := make([]float64, 0, 16)
+		seenEdge := make(map[superEdgeKey]bool, 64)
+
+		for _, smp := range samples {
+			if smp.isBreak {
+				prevSID = -1
+				subAlts = subAlts[:0]
+				continue
+			}
+			sid, ok := cellToSuper[smp.cell]
+			if !ok {
+				continue
+			}
+			if prevSID < 0 {
+				prevSID = sid
+				prevDist = float64(smp.distM)
+				prevAlt = float64(smp.altM)
+				prevHasAlt = smp.hasAlt
+				subAlts = subAlts[:0]
+				if smp.hasAlt {
+					subAlts = append(subAlts, float64(smp.altM))
+				}
+				continue
+			}
+			if sid == prevSID {
+				if smp.hasAlt {
+					subAlts = append(subAlts, float64(smp.altM))
+				}
+				continue
+			}
+
+			// Transitioned from prevSID -> sid!
+			sek, sameDir := makeSuperEdgeKey(prevSID, sid)
+			if sed := sEdges[sek]; sed != nil && !seenEdge[sek] {
+				seenEdge[sek] = true
+				chord := math.Hypot(sNodes[prevSID].x-sNodes[sid].x, sNodes[prevSID].y-sNodes[sid].y)
+				actualDist := float64(smp.distM) - prevDist
+				if actualDist >= 5.0 && actualDist <= math.Max(chord*2.5, chord+100.0) {
+					if len(sed.dists) < 40 {
+						sed.dists = append(sed.dists, actualDist)
+					}
+					if prevHasAlt && smp.hasAlt && len(sed.gainsUV) < 40 {
+						subAlts = append(subAlts, float64(smp.altM))
+						netDelta := float64(smp.altM) - prevAlt
+						// Reject implausible GPS/baro elevation spikes (>45% grade)
+						if actualDist < 5.0 || math.Abs(netDelta)/actualDist <= 0.45 {
+							gFwd, gRev := computeDirectionalGain(subAlts, 0.8)
+							// Sanity cap: internal gain cannot exceed 45% of actual distance
+							maxG := math.Max(3.0, actualDist*0.45)
+							if gFwd <= maxG && gRev <= maxG {
+								if sameDir {
+									sed.gainsUV = append(sed.gainsUV, gFwd)
+									sed.gainsVU = append(sed.gainsVU, gRev)
+									sed.netDeltas = append(sed.netDeltas, netDelta)
+								} else {
+									sed.gainsUV = append(sed.gainsUV, gRev)
+									sed.gainsVU = append(sed.gainsVU, gFwd)
+									sed.netDeltas = append(sed.netDeltas, -netDelta)
+								}
+							}
+						}
+					}
+				}
+			}
+
+			prevSID = sid
+			prevDist = float64(smp.distM)
+			prevAlt = float64(smp.altM)
+			prevHasAlt = smp.hasAlt
+			subAlts = subAlts[:0]
+			if smp.hasAlt {
+				subAlts = append(subAlts, float64(smp.altM))
 			}
 		}
 	}
@@ -1161,17 +1295,41 @@ func buildCleanTrailGraph(
 	visitedEdge := make(map[superEdgeKey]bool)
 	var edges []GraphEdge
 
-	getEdgeDelta := func(a, b int) (float64, int) {
+	getSuperEdgeMetrics := func(a, b int, chordLen float64) (segLen, gainAB, gainBA, netAB float64, rc int) {
 		sek, sameDir := makeSuperEdgeKey(a, b)
 		sed := keptSuperEdges[sek]
 		if sed == nil {
-			return 0, 0
+			return chordLen, 0, 0, 0, 0
 		}
-		med := medianFloat(sed.deltas)
+		rc = sed.runCount
+		segLen = chordLen
+		if len(sed.dists) > 0 {
+			segLen = medianFloat(sed.dists)
+		}
+		if len(sed.gainsUV) > 0 {
+			gUV := medianFloat(sed.gainsUV)
+			gVU := medianFloat(sed.gainsVU)
+			nUV := medianFloat(sed.netDeltas)
+			if sameDir {
+				return segLen, gUV, gVU, nUV, rc
+			}
+			return segLen, gVU, gUV, -nUV, rc
+		}
+		// Fallback to median grade * segLen if direct trace samples weren't captured
+		medGrade := medianFloat(sed.deltas)
 		if !sameDir {
-			med = -med
+			medGrade = -medGrade
 		}
-		return med, sed.runCount
+		if medGrade > 0.40 {
+			medGrade = 0.40
+		} else if medGrade < -0.40 {
+			medGrade = -0.40
+		}
+		dEle := medGrade * segLen
+		if dEle >= 0 {
+			return segLen, dEle, 0, dEle, rc
+		}
+		return segLen, 0, -dEle, dEle, rc
 	}
 
 	buildChain := func(uSuper, firstNext int) {
@@ -1208,10 +1366,12 @@ func buildCleanTrailGraph(
 		uID := addNode(uSuper)
 		vID := addNode(curr)
 
-		// Build polyline using robust median relative elevation deltas along the chain
+		// Build polyline using exact per-super-edge median traced distance, climb, descent, and net delta
 		pts := make([][3]float64, len(chain))
 		relAlts := make([]float64, len(chain))
 		length := 0.0
+		gainUV := 0.0
+		gainVU := 0.0
 		minRC := math.MaxInt32
 		baseEle := sNodes[chain[0]].alt
 		relAlts[0] = 0
@@ -1221,29 +1381,21 @@ func buildCleanTrailGraph(
 			lat, lon := proj.toLatLon(sn.x, sn.y)
 			if i > 0 {
 				prevSN := sNodes[chain[i-1]]
-				segLen := math.Hypot(sn.x-prevSN.x, sn.y-prevSN.y)
+				chordLen := math.Hypot(sn.x-prevSN.x, sn.y-prevSN.y)
+				segLen, gAB, gBA, netAB, rc := getSuperEdgeMetrics(chain[i-1], sid, chordLen)
 				length += segLen
-				medGrade, rc := getEdgeDelta(chain[i-1], sid)
+				gainUV += gAB
+				gainVU += gBA
 				if rc > 0 && rc < minRC {
 					minRC = rc
 				}
-				// Clamp median grade to plausible range (<= 40%) and scale by super-edge length
-				if medGrade > 0.40 {
-					medGrade = 0.40
-				} else if medGrade < -0.40 {
-					medGrade = -0.40
-				}
-				dEle := medGrade * segLen
-				relAlts[i] = relAlts[i-1] + dEle
+				relAlts[i] = relAlts[i-1] + netAB
 			}
 			pts[i] = [3]float64{lat, lon, baseEle + relAlts[i]}
 		}
 		if minRC == math.MaxInt32 {
 			minRC = minRuns
 		}
-
-		// Compute directional elevation gain with a 1.0m hysteresis threshold (data is already 5-pt smoothed + median filtered)
-		gainUV, gainVU := computeDirectionalGain(relAlts, 1.0)
 
 		// Compute unit leaving/arriving direction vectors for anti-U-turn filtering
 		startDirX, startDirY := computeChainDir(sNodes, chain, true)

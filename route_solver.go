@@ -255,13 +255,10 @@ func evalLoopCandidate(g *TrailGraph, steps []RouteStep, repeatInfo *RepeatLoopI
 	}
 
 	length := 0.0
+	rawGain := 0.0
+	rawLoss := 0.0
 	counts := make(map[int]int, len(steps))
 	edgeSet := make(map[int]float64, len(steps))
-
-	// Build continuous relative elevation sequence along the entire loop
-	relAlts := make([]float64, 0, len(steps)*4+1)
-	curEle := 0.0
-	relAlts = append(relAlts, curEle)
 
 	// Track spatial corridor cells occupied by distinct edges to catch parallel out-and-backs
 	corridorOwner := make(map[gridKey]int, len(steps)*3)
@@ -271,26 +268,15 @@ func evalLoopCandidate(g *TrailGraph, steps []RouteStep, repeatInfo *RepeatLoopI
 	for _, st := range steps {
 		e := &g.Edges[st.EdgeID]
 		length += e.Length
+		if st.Forward {
+			rawGain += e.GainUV
+			rawLoss += e.GainVU
+		} else {
+			rawGain += e.GainVU
+			rawLoss += e.GainUV
+		}
 		counts[st.EdgeID]++
 		edgeSet[st.EdgeID] = e.Length
-
-		// Append relative elevation profile of this edge
-		nPts := len(e.Points)
-		if nPts >= 2 {
-			if st.Forward {
-				base := e.Points[0][2]
-				for i := 1; i < nPts; i++ {
-					relAlts = append(relAlts, curEle+(e.Points[i][2]-base))
-				}
-				curEle += e.NetDeltaUV
-			} else {
-				base := e.Points[nPts-1][2]
-				for i := nPts - 2; i >= 0; i-- {
-					relAlts = append(relAlts, curEle+(e.Points[i][2]-base))
-				}
-				curEle -= e.NetDeltaUV
-			}
-		}
 
 		// Spatial corridor overlap check: only count when a *different* edge enters an already-used cell
 		if counts[st.EdgeID] == 1 {
@@ -325,25 +311,15 @@ func evalLoopCandidate(g *TrailGraph, steps []RouteStep, repeatInfo *RepeatLoopI
 		totalOverlap = length
 	}
 
-	// Distribute any residual loop-closure elevation drift linearly so Gain == Loss on a closed loop
-	if n := len(relAlts); n >= 2 {
-		drift := relAlts[n-1] - relAlts[0]
-		if math.Abs(drift) > 0.01 {
-			denom := float64(n - 1)
-			for i := 1; i < n; i++ {
-				relAlts[i] -= drift * (float64(i) / denom)
-			}
-		}
-	}
-
-	// Compute clean elevation gain/loss along the continuous loop profile with 1.0m hysteresis
-	gain, loss := computeDirectionalGain(relAlts, 1.0)
+	// On a closed loop, true Gain == Loss == 0.5 * (rawGain + rawLoss).
+	// Averaging cancels any tiny directional median asymmetry while preserving true rolling vert.
+	balancedVert := 0.5 * (rawGain + rawLoss)
 
 	return &candidateRoute{
 		steps:      steps,
 		length:     length,
-		gain:       gain,
-		loss:       loss,
+		gain:       balancedVert,
+		loss:       balancedVert,
 		overlap:    totalOverlap,
 		repeatInfo: repeatInfo,
 		edgeSet:    edgeSet,
