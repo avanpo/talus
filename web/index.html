@@ -7,6 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛰️</text></svg>">
     <link rel="stylesheet" href="/common.css">
     <script src="/common.js"></script>
+    <script src="/selectors.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <style>
         :root {
@@ -379,6 +380,7 @@
                     <span class="status-dot" id="statusDot"></span>
                     <span id="statusText">Checking...</span>
                 </div>
+                <a href="/api/export" class="btn-export" id="btnExport" download title="Download all raw Strava activity JSON files as a ZIP archive">⬇ Raw Data</a>
                 <button class="btn-sync" id="btnSync" onclick="triggerSync()">Sync Now</button>
             </div>
         </div>
@@ -386,31 +388,14 @@
 
     <main>
         <div class="controls-card">
-            <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+            <div style="display:flex; gap:0.85rem; align-items:center; flex-wrap:wrap;">
+                <div id="talusSelectors"></div>
+
                 <div class="btn-group" id="periodGroup">
                     <button class="btn-toggle" data-period="week" onclick="setPeriod('week')">Weekly</button>
                     <button class="btn-toggle active" data-period="month" onclick="setPeriod('month')">Monthly</button>
                     <button class="btn-toggle" data-period="year" onclick="setPeriod('year')">Yearly</button>
                 </div>
-
-                <select class="select-input" id="sportSelect" onchange="loadStats()">
-                    <option value="cardio" selected>All Cardio</option>
-                    <option value="run">All Running</option>
-                    <option value="trail">Trail Running</option>
-                    <option value="road">Road Running</option>
-                    <option value="treadmill">Treadmill Running</option>
-                    <option value="hike">Hiking &amp; Walking</option>
-                    <option value="ride">All Cycling</option>
-                    <option value="gravel">Gravel Cycling</option>
-                    <option value="mtb">Mountain Biking</option>
-                    <option value="virtual_ride">Virtual Cycling</option>
-                    <option value="ski_tour">Backcountry Skiing</option>
-                    <option value="all">All Sports</option>
-                </select>
-
-                <select class="select-input" id="yearSelect" onchange="loadStats()">
-                    <option value="0">All Years</option>
-                </select>
             </div>
         </div>
 
@@ -488,7 +473,6 @@
         let yoyVolumeChartInstance = null;
         let yoyMetric = 'distance';
         let yoyData = null;
-        let initialYearsLoaded = false;
 
         // Outrun / Vaporwave palette (ordered by volume/rank in each graph: 1st gets #0, 2nd gets #1, etc.)
         const outrunPalette = [
@@ -557,11 +541,11 @@
         }
 
         async function loadStats() {
-            const sport = document.getElementById('sportSelect').value;
-            const year = document.getElementById('yearSelect').value;
+            const sport = TalusSelectors.getSport();
+            const year = TalusSelectors.getYear();
 
             try {
-                const res = await fetch(`/api/stats?period=${currentPeriod}&sport=${sport}&year=${year}`);
+                const res = await fetch(`/api/stats?period=${encodeURIComponent(currentPeriod)}&sport=${encodeURIComponent(sport)}&year=${encodeURIComponent(year)}`);
                 if (!res.ok) throw new Error('API error');
                 const data = await res.json();
                 loadYoYVolume(sport);
@@ -572,13 +556,8 @@
                 document.getElementById('distChartTitle').innerText = `Distance (${distUnit})`;
                 document.getElementById('elevChartTitle').innerText = `Elevation Gain (${elevUnit})`;
 
-                if (!initialYearsLoaded && data.years && data.years.length > 0) {
-                    const select = document.getElementById('yearSelect');
-                    const currVal = select.value;
-                    select.innerHTML = '<option value="0">All Years</option>' + 
-                        data.years.map(y => `<option value="${y}">${y}</option>`).join('');
-                    select.value = currVal;
-                    initialYearsLoaded = true;
+                if (data.years && data.years.length > 0) {
+                    TalusSelectors.setYears(data.years);
                 }
 
                 // Update KPI Cards
@@ -845,7 +824,7 @@
                 : `Year-over-Year Cumulative Elevation (${elevUnit})`;
 
             const palette = ['#94a3b8', '#64748b', '#0ea5e9', '#16a34a', '#d97706', '#2563eb'];
-            const selectedYear = parseInt(document.getElementById('yearSelect').value, 10);
+            const selectedYear = TalusSelectors.getYearInt();
             const years = yoyData.years;
 
             const datasets = years.map((yr, idx) => {
@@ -921,6 +900,9 @@
             });
         }
 
+        TalusSelectors.init('talusSelectors', {
+            onChange: () => loadStats()
+        });
         setInterval(updateStatus, 15000);
         updateStatus();
         loadStats();

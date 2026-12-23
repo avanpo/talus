@@ -28,7 +28,8 @@ type RouteBuildRequest struct {
 	ToleranceKm      float64 `json:"tolerance_km"`       // default 1.0
 	MaxOverlapPct    float64 `json:"max_overlap_pct"`    // default 5.0 (0..100)
 	MinRuns          int     `json:"min_runs"`           // default 2
-	SportFilter      string  `json:"sport_filter"`       // "run" (default), "foot" (run+hike+walk), "all"
+	SportFilter      string  `json:"sport_filter"`       // unified sport filter (default "run"), also supports "foot"
+	Year             int     `json:"year"`               // 0 = all years, or specific year e.g. 2026
 	AllowRepeatLoops bool    `json:"allow_repeat_loops"` // default false
 	MinLoopGainM     float64 `json:"min_loop_gain_m"`    // default 400.0
 	SnapRadiusM      float64 `json:"snap_radius_m"`      // default 35.0
@@ -72,8 +73,16 @@ func (r *RouteBuildRequest) Normalize() error {
 		r.SportFilter = "run"
 	}
 	r.SportFilter = strings.ToLower(strings.TrimSpace(r.SportFilter))
-	if r.SportFilter != "run" && r.SportFilter != "foot" && r.SportFilter != "all" {
+	switch r.SportFilter {
+	case "run", "running", "trail", "road", "treadmill", "cardio", "all_cardio",
+		"hike", "walk", "foot", "ride", "bike", "cycling", "gravel", "mtb",
+		"virtual_ride", "ski_tour", "ski", "skiing", "all", "all_sports":
+		// valid filter
+	default:
 		r.SportFilter = "run"
+	}
+	if r.Year < 0 {
+		r.Year = 0
 	}
 	if r.MinLoopGainM <= 0 {
 		r.MinLoopGainM = 400.0
@@ -254,6 +263,11 @@ type routeActivityFile struct {
 	Name               string    `json:"name"`
 	Type               string    `json:"type"`
 	SportType          string    `json:"sport_type"`
+	StartDate          time.Time `json:"start_date"`
+	StartDateLocal     string    `json:"start_date_local"`
+	Timezone           string    `json:"timezone"`
+	UtcOffset          float64   `json:"utc_offset"`
+	Distance           float64   `json:"distance"`
 	TotalElevationGain float64   `json:"total_elevation_gain"`
 	StartLatLng        []float64 `json:"start_latlng"`
 	Streams     struct {
@@ -266,25 +280,32 @@ type routeActivityFile struct {
 	} `json:"streams"`
 }
 
+func matchesRouteActivityFilter(act *ActivityDetail, filter string) bool {
+	if act == nil {
+		return false
+	}
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" {
+		f = "run"
+	}
+	if f != "treadmill" && f != "virtual_ride" && (IsTreadmillRun(act) || IsVirtualRide(act)) {
+		return false
+	}
+	if f == "foot" {
+		return IsRunActivity(act) ||
+			act.Type == "Hike" || act.SportType == "Hike" ||
+			act.Type == "Walk" || act.SportType == "Walk"
+	}
+	return MatchesSportFilter(act, f)
+}
+
 func matchesRouteSportFilter(actType, sportType, name, filter string) bool {
 	dummy := &ActivityDetail{
 		Type:      actType,
 		SportType: sportType,
 		Name:      name,
 	}
-	if IsTreadmillRun(dummy) || IsVirtualRide(dummy) {
-		return false
-	}
-	switch filter {
-	case "all":
-		return true
-	case "foot":
-		return IsRunActivity(dummy) ||
-			actType == "Hike" || sportType == "Hike" ||
-			actType == "Walk" || sportType == "Walk"
-	default: // "run"
-		return IsRunActivity(dummy)
-	}
+	return matchesRouteActivityFilter(dummy, filter)
 }
 
 type localProj struct {
@@ -384,6 +405,7 @@ type graphCacheKey struct {
 	snapRadiusQ int
 	minRuns     int
 	sportFilter string
+	year        int
 }
 
 var (
@@ -447,6 +469,7 @@ func BuildTrailGraph(ctx context.Context, dataDir string, req RouteBuildRequest,
 		snapRadiusQ: int(math.Round(req.SnapRadiusM)),
 		minRuns:     req.MinRuns,
 		sportFilter: req.SportFilter,
+		year:        req.Year,
 	}
 	effectiveRadiusM := float64(cacheKey.maxRadiusQ) * 1000.0
 
@@ -490,7 +513,7 @@ func BuildTrailGraph(ctx context.Context, dataDir string, req RouteBuildRequest,
 				if ctx.Err() != nil {
 					return
 				}
-				ext := parseActivityForGrid(path, proj, maxRadiusSq, fineCellSize, req.SportFilter)
+				ext := parseActivityForGrid(path, proj, maxRadiusSq, fineCellSize, req.SportFilter, req.Year)
 				if ext != nil {
 					select {
 					case results <- ext:
@@ -610,7 +633,7 @@ func BuildTrailGraph(ctx context.Context, dataDir string, req RouteBuildRequest,
 	return graph, nil
 }
 
-func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize float64, sportFilter string) *activityGridExtract {
+func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize float64, sportFilter string, year int) *activityGridExtract {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
@@ -619,7 +642,21 @@ func parseActivityForGrid(path string, proj localProj, maxRadiusSq, cellSize flo
 	if err := json.Unmarshal(data, &act); err != nil {
 		return nil
 	}
-	if !matchesRouteSportFilter(act.Type, act.SportType, act.Name, sportFilter) {
+	detail := &ActivityDetail{
+		Type:               act.Type,
+		SportType:          act.SportType,
+		Name:               act.Name,
+		StartDate:          act.StartDate,
+		StartDateLocal:     act.StartDateLocal,
+		Timezone:           act.Timezone,
+		UtcOffset:          act.UtcOffset,
+		Distance:           act.Distance,
+		TotalElevationGain: act.TotalElevationGain,
+	}
+	if year > 0 && detail.LocalStartTime().Year() != year {
+		return nil
+	}
+	if !matchesRouteActivityFilter(detail, sportFilter) {
 		return nil
 	}
 	latlng := act.Streams.LatLng.Data
@@ -1693,8 +1730,17 @@ func computeDirectionalGain(alts []float64, threshold float64) (float64, float64
 // DetectFrequentStarts scans activities and returns the top starting locations clustered
 // within ~250m so the UI can offer quick-pick start points.
 func DetectFrequentStarts(dataDir string, limit int) []StartCluster {
+	return DetectFrequentStartsFiltered(dataDir, limit, "foot", 0)
+}
+
+// DetectFrequentStartsFiltered scans activities matching sport and year (0 = all years)
+// and returns the top starting locations clustered within ~250m.
+func DetectFrequentStartsFiltered(dataDir string, limit int, sport string, year int) []StartCluster {
 	if limit <= 0 {
 		limit = 5
+	}
+	if sport == "" {
+		sport = "foot"
 	}
 	activitiesDir := filepath.Join(dataDir, "activities")
 	entries, err := os.ReadDir(activitiesDir)
@@ -1709,10 +1755,16 @@ func DetectFrequentStarts(dataDir string, limit int) []StartCluster {
 	}
 
 	type startOnlyFile struct {
-		Name        string    `json:"name"`
-		Type        string    `json:"type"`
-		SportType   string    `json:"sport_type"`
-		StartLatLng []float64 `json:"start_latlng"`
+		Name               string    `json:"name"`
+		Type               string    `json:"type"`
+		SportType          string    `json:"sport_type"`
+		StartDate          time.Time `json:"start_date"`
+		StartDateLocal     string    `json:"start_date_local"`
+		Timezone           string    `json:"timezone"`
+		UtcOffset          float64   `json:"utc_offset"`
+		Distance           float64   `json:"distance"`
+		TotalElevationGain float64   `json:"total_elevation_gain"`
+		StartLatLng        []float64 `json:"start_latlng"`
 	}
 
 	var clusters []*cluster
@@ -1733,7 +1785,21 @@ func DetectFrequentStarts(dataDir string, limit int) []StartCluster {
 		if len(sf.StartLatLng) < 2 || (sf.StartLatLng[0] == 0 && sf.StartLatLng[1] == 0) {
 			continue
 		}
-		if !matchesRouteSportFilter(sf.Type, sf.SportType, sf.Name, "foot") {
+		detail := &ActivityDetail{
+			Name:               sf.Name,
+			Type:               sf.Type,
+			SportType:          sf.SportType,
+			StartDate:          sf.StartDate,
+			StartDateLocal:     sf.StartDateLocal,
+			Timezone:           sf.Timezone,
+			UtcOffset:          sf.UtcOffset,
+			Distance:           sf.Distance,
+			TotalElevationGain: sf.TotalElevationGain,
+		}
+		if year > 0 && detail.LocalStartTime().Year() != year {
+			continue
+		}
+		if !matchesRouteActivityFilter(detail, sport) {
 			continue
 		}
 		lat, lon := sf.StartLatLng[0], sf.StartLatLng[1]

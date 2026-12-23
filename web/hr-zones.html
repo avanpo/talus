@@ -7,6 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛰️</text></svg>">
     <link rel="stylesheet" href="/common.css">
     <script src="/common.js"></script>
+    <script src="/selectors.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <style>
         :root {
@@ -637,6 +638,7 @@
                     <span class="status-dot" id="statusDot"></span>
                     <span id="statusText">Checking...</span>
                 </div>
+                <a href="/api/export" class="btn-export" id="btnExport" download title="Download all raw Strava activity JSON files as a ZIP archive">⬇ Raw Data</a>
                 <button class="btn-sync" id="btnSync" onclick="triggerSync()">Sync Now</button>
             </div>
         </div>
@@ -644,26 +646,7 @@
 
     <main>
         <div class="controls-card">
-            <div class="controls-group">
-                <div class="controls-group">
-                    <span class="controls-label">Activity Type:</span>
-                    <select id="sportSelect" class="select-input" onchange="loadHRZones()" style="min-width: 230px;">
-                        <option value="all">All Activities</option>
-                        <option value="running" selected>All Running Activities</option>
-                        <option value="cycling">All Cycling Activities</option>
-                    </select>
-                </div>
-
-                <div class="controls-group">
-                    <span class="controls-label">Years:</span>
-                    <div class="segmented-toggle" role="group" aria-label="Year filter mode">
-                        <button type="button" id="btnAllYears" class="segmented-btn active" onclick="setYearMode('all')">All Years</button>
-                        <button type="button" id="btnSpecificYear" class="segmented-btn" onclick="setYearMode('specific')">Specific Year</button>
-                    </div>
-                    <select id="yearSelect" class="select-input" onchange="onYearSelectChange()" style="min-width: 120px; display: none;">
-                    </select>
-                </div>
-            </div>
+            <div id="talusSelectors"></div>
 
             <div class="meta-summary" id="metaSummary">Loading heart rate telemetry...</div>
         </div>
@@ -760,8 +743,6 @@
             '#e11d48'  // Z5 VO2 Max - Rose
         ];
 
-        let yearMode = 'all';
-        let availableYears = [];
         let estimatedZones = [];
         let savedZones = [];
         let hasSavedZones = false;
@@ -771,40 +752,6 @@
         let monthlyBPMHistograms = {};
         let bpmChartInstance = null;
         let monthlyZoneChartInstance = null;
-
-        function setYearMode(mode) {
-            yearMode = mode;
-            const btnAll = document.getElementById('btnAllYears');
-            const btnSpec = document.getElementById('btnSpecificYear');
-            const yearSel = document.getElementById('yearSelect');
-
-            if (mode === 'all') {
-                btnAll.classList.add('active');
-                btnSpec.classList.remove('active');
-                yearSel.style.display = 'none';
-            } else {
-                btnAll.classList.remove('active');
-                btnSpec.classList.add('active');
-                yearSel.style.display = 'inline-block';
-            }
-            loadHRZones();
-        }
-
-        function onYearSelectChange() {
-            if (yearMode !== 'specific') {
-                yearMode = 'specific';
-                document.getElementById('btnAllYears').classList.remove('active');
-                document.getElementById('btnSpecificYear').classList.add('active');
-                document.getElementById('yearSelect').style.display = 'inline-block';
-            }
-            loadHRZones();
-        }
-
-        function getSelectedYear() {
-            if (yearMode === 'all') return 0;
-            const val = parseInt(document.getElementById('yearSelect').value, 10);
-            return isNaN(val) ? 0 : val;
-        }
 
         function formatDuration(seconds) {
             if (!seconds || seconds <= 0) return '0m';
@@ -816,8 +763,8 @@
         }
 
         async function loadHRZones() {
-            const sport = document.getElementById('sportSelect').value;
-            const year = getSelectedYear();
+            const sport = TalusSelectors.getSport();
+            const year = TalusSelectors.getYearInt();
             setFeedback('', false);
 
             try {
@@ -825,8 +772,9 @@
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
 
-                availableYears = data.years || [];
-                populateYearSelect(availableYears, year);
+                if (data.years && data.years.length > 0) {
+                    TalusSelectors.setYears(data.years);
+                }
 
                 estimatedZones = data.estimated_zones || [];
                 bpmHistogram = data.bpm_histogram || {};
@@ -850,28 +798,6 @@
                 console.error('Failed to load HR zones:', err);
                 setFeedback('Failed to load HR zone data.', true);
             }
-        }
-
-        function populateYearSelect(years, currentYear) {
-            const sel = document.getElementById('yearSelect');
-            const prevVal = currentYear || parseInt(sel.value, 10);
-            sel.innerHTML = '';
-            if (years.length === 0) {
-                const opt = document.createElement('option');
-                opt.value = '0';
-                opt.textContent = 'No years';
-                sel.appendChild(opt);
-                return;
-            }
-            years.forEach((y, idx) => {
-                const opt = document.createElement('option');
-                opt.value = String(y);
-                opt.textContent = String(y);
-                if (prevVal === y || (!prevVal && idx === 0)) {
-                    opt.selected = true;
-                }
-                sel.appendChild(opt);
-            });
         }
 
         function setSourceBadge(isSaved) {
@@ -1381,7 +1307,7 @@
         }
 
         async function saveZones() {
-            const sport = document.getElementById('sportSelect').value;
+            const sport = TalusSelectors.getSport();
             // Read latest values from inputs to ensure accuracy
             const zonesToSave = activeZones.map((z, idx) => ({
                 zone: idx + 1,
@@ -1415,7 +1341,7 @@
         }
 
         async function resetToEstimated() {
-            const sport = document.getElementById('sportSelect').value;
+            const sport = TalusSelectors.getSport();
             try {
                 const res = await fetch('/api/hr-zones', {
                     method: 'POST',
@@ -1478,6 +1404,14 @@
         }
 
         document.addEventListener('DOMContentLoaded', () => {
+            TalusSelectors.init('talusSelectors', {
+                onChange: (_state, changed) => {
+                    if (changed === 'sport') {
+                        zoneSourceMode = null;
+                    }
+                    loadHRZones();
+                }
+            });
             refreshStatus();
             setInterval(refreshStatus, 10000);
             loadHRZones();

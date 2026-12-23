@@ -439,6 +439,7 @@ func (s *ActivityStore) ReloadIfNeeded() error {
 			effortStat := &SegmentEffortStats{
 				ID:                  eff.ID,
 				ActivityID:          act.ID,
+				Activity:            act,
 				ActivityName:        act.Name,
 				Sport:               sport,
 				SegmentID:           segID,
@@ -610,6 +611,12 @@ func (s *ActivityStore) GetAvailableYears() ([]int, error) {
 // sorted newest first, along with the total count of matching activities.
 // If limit <= 0, all matching activities are returned.
 func (s *ActivityStore) GetActivities(limit int, sport string, query string) ([]*ActivityDetail, int, error) {
+	return s.GetActivitiesFiltered(limit, sport, query, 0)
+}
+
+// GetActivitiesFiltered returns activities matching the sport, name query, and year filters (year <= 0 means all years),
+// sorted newest first, along with the total count of matching activities.
+func (s *ActivityStore) GetActivitiesFiltered(limit int, sport string, query string, year int) ([]*ActivityDetail, int, error) {
 	if err := s.ReloadIfNeeded(); err != nil {
 		return nil, 0, err
 	}
@@ -629,6 +636,9 @@ func (s *ActivityStore) GetActivities(limit int, sport string, query string) ([]
 
 	for i := total - 1; i >= 0; i-- {
 		act := s.activities[i]
+		if year > 0 && act.LocalStartTime().Year() != year {
+			continue
+		}
 		if MatchesSportFilter(act, sport) {
 			if query != "" && !strings.Contains(strings.ToLower(act.Name), query) {
 				continue
@@ -756,7 +766,7 @@ func (s *ActivityStore) GetHRZoneData(sport string, year int) ([]int, []*Activit
 		if year > 0 && locTime.Year() != year {
 			continue
 		}
-		if sport != "all" && GetSportCategory(item.activity) != sport {
+		if !MatchesSportFilter(item.activity, sport) {
 			continue
 		}
 
@@ -789,7 +799,7 @@ func (s *ActivityStore) GetTrainingLoad(sport string, year int, hrMaxOverride fl
 			if item.activity == nil {
 				continue
 			}
-			if sport != "all" && GetSportCategory(item.activity) != sport {
+			if IsDownhillSki(item.activity) || !MatchesSportFilter(item.activity, sport) {
 				continue
 			}
 			if item.hrSummary != nil {
@@ -808,7 +818,7 @@ func (s *ActivityStore) GetTrainingLoad(sport string, year int, hrMaxOverride fl
 		if item.activity == nil {
 			continue
 		}
-		if sport != "all" && GetSportCategory(item.activity) != sport {
+		if IsDownhillSki(item.activity) || !MatchesSportFilter(item.activity, sport) {
 			continue
 		}
 		trimp := computeActivityTRIMP(item.activity, item.hrSummary, hrMax)
@@ -856,8 +866,19 @@ func (s *ActivityStore) GetTrainingLoad(sport string, year int, hrMaxOverride fl
 
 // GetRunningBests returns all-time and selected-season running milestones (BestEfforts + Longest Run + Biggest Vert).
 func (s *ActivityStore) GetRunningBests(year int, unit string) []BestRecordJSON {
+	return s.GetBests("run", year, unit)
+}
+
+// GetBests returns all-time and selected-season milestones filtered by sport.
+func (s *ActivityStore) GetBests(sport string, year int, unit string) []BestRecordJSON {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	if sport == "" {
+		sport = "run"
+	}
+	sportLower := strings.ToLower(strings.TrimSpace(sport))
+	isRunFilter := sportLower == "run" || sportLower == "running" || sportLower == "trail" || sportLower == "road" || sportLower == "treadmill"
 
 	distMult := 1.0 / 1000.0
 	distUnit := "km"
@@ -901,7 +922,7 @@ func (s *ActivityStore) GetRunningBests(year int, unit string) []BestRecordJSON 
 	var allTimeVert, seasonVert maxRec
 
 	for _, act := range s.activities {
-		if !IsRunActivity(act) {
+		if IsDownhillSki(act) || !MatchesSportFilter(act, sport) {
 			continue
 		}
 		loc := act.LocalStartTime()
@@ -965,8 +986,12 @@ func (s *ActivityStore) GetRunningBests(year int, unit string) []BestRecordJSON 
 	}
 
 	if allTimeDist.val > 0 {
+		longestLabel := "Longest Activity"
+		if isRunFilter {
+			longestLabel = "Longest Run"
+		}
 		rec := BestRecordJSON{
-			Label:          "Longest Run",
+			Label:          longestLabel,
 			AllTimeVal:     fmt.Sprintf("%.1f %s", allTimeDist.val*distMult, distUnit),
 			AllTimeDate:    allTimeDist.dateFmt,
 			AllTimeActID:   allTimeDist.actID,
@@ -1121,23 +1146,11 @@ func (s *ActivityStore) GetYoYVolume(sport string, unit string) YoYVolumeRespons
 	curDOY := now.YearDay()
 
 	for _, act := range s.activities {
-		if sport != "" && sport != "all" {
-			cat := GetSportCategory(act)
-			if sport == "run" || sport == "running" {
-				if cat != "running" {
-					continue
-				}
-			} else if sport == "ride" || sport == "cycling" {
-				if cat != "cycling" {
-					continue
-				}
-			} else if sport == "ski" || sport == "skiing" {
-				if cat != "skiing" {
-					continue
-				}
-			} else if !strings.EqualFold(cat, sport) && !strings.EqualFold(act.SportType, sport) {
-				continue
-			}
+		if IsDownhillSki(act) {
+			continue
+		}
+		if !MatchesSportFilter(act, sport) {
+			continue
 		}
 		loc := act.LocalStartTime()
 		yr := loc.Year()

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"compress/flate"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -647,7 +650,7 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 	// Fit personal temperature-adjusted EF model across all years for this sport
 	var sportRuns []*RunStats
 	for _, run := range runs {
-		if sport == "all" || run.Sport == sport {
+		if run.Activity != nil && MatchesSportFilter(run.Activity, sport) {
 			sportRuns = append(sportRuns, run)
 		}
 	}
@@ -748,7 +751,7 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 
 	var runsJSON []ProgressRunJSON
 	for _, run := range runs {
-		if sport != "all" && run.Sport != sport {
+		if run.Activity == nil || !MatchesSportFilter(run.Activity, sport) {
 			continue
 		}
 		if year > 0 && run.Activity.LocalStartTime().Year() != year {
@@ -759,11 +762,15 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 
 	var segmentsJSON []ProgressSegmentJSON
 	for _, seg := range segments {
-		if sport != "all" && seg.Sport != sport {
-			continue
-		}
 		var effortsJSON []ProgressSegmentEffortJSON
 		for _, eff := range seg.Efforts {
+			if eff.Activity != nil {
+				if !MatchesSportFilter(eff.Activity, sport) {
+					continue
+				}
+			} else if sport != "all" && seg.Sport != sport {
+				continue
+			}
 			locEffTime := eff.LocalStartTime()
 			if year > 0 && locEffTime.Year() != year {
 				continue
@@ -888,11 +895,11 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 
 	var clustersJSON []ProgressClusterJSON
 	for _, cluster := range clusters {
-		if sport != "all" && cluster.Sport != sport {
-			continue
-		}
 		var clusterRunsJSON []ProgressRunJSON
 		for _, cr := range cluster.Runs {
+			if cr.Activity == nil || !MatchesSportFilter(cr.Activity, sport) {
+				continue
+			}
 			if year > 0 && cr.Activity.LocalStartTime().Year() != year {
 				continue
 			}
@@ -958,13 +965,23 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 		cfgDir = daemon.dir
 	}
 	if cfg, err := LoadHRZonesWithFallback(cfgDir, daemon.dataDir); err == nil && cfg != nil {
-		if z, ok := cfg.ZonesBySport[sport]; ok && len(z) == 5 && z[4].Max > 100 {
+		hrSport := NormalizeHRSport(sport)
+		z, ok := cfg.ZonesBySport[hrSport]
+		if !ok {
+			switch hrSport {
+			case "trail", "road", "treadmill":
+				z, ok = cfg.ZonesBySport["running"]
+			case "gravel", "mtb", "virtual_ride":
+				z, ok = cfg.ZonesBySport["cycling"]
+			}
+		}
+		if ok && len(z) == 5 && z[4].Max > 100 {
 			hrMaxOverride = float64(z[4].Max)
 		}
 	}
 
 	trainingLoad, yoyCTL := store.GetTrainingLoad(sport, year, hrMaxOverride)
-	bests := store.GetRunningBests(year, unit)
+	bests := store.GetBests(sport, year, unit)
 
 	resp := ProgressResponse{
 		Sport:           sport,
@@ -1032,6 +1049,134 @@ func handleTriggerSyncAPI(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "started", "message": "Sync started in background"})
 	} else {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "in_progress", "message": "Sync already running"})
+	}
+}
+
+func addFileToZip(zw *zip.Writer, diskPath, zipPath string) error {
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+
+	hdr, err := zip.FileInfoHeader(info)
+	if err != nil {
+		return err
+	}
+	hdr.Name = zipPath
+	hdr.Method = zip.Deflate
+
+	entry, err := zw.CreateHeader(hdr)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(entry, f)
+	return err
+}
+
+// handleExportRawDataAPI streams all raw Strava activity JSON files (plus non-secret metadata/HR zones)
+// as a ZIP archive. OAuth credentials and tokens (.talus-config.json) are strictly excluded.
+func handleExportRawDataAPI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if daemon == nil {
+		http.Error(w, "server not initialized", http.StatusInternalServerError)
+		return
+	}
+
+	dataDir := daemon.dataDir
+	if dataDir == "" {
+		dataDir = daemon.dir
+	}
+	configDir := daemon.configDir
+	if configDir == "" {
+		configDir = dataDir
+	}
+	metadataDir := daemon.metadataDir
+	if metadataDir == "" {
+		metadataDir = configDir
+	}
+
+	activitiesDir := filepath.Join(dataDir, "activities")
+	entries, err := os.ReadDir(activitiesDir)
+	if err != nil && !os.IsNotExist(err) {
+		http.Error(w, fmt.Sprintf("Failed to read activities directory: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	var activityFiles []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || filepath.Ext(name) != ".json" {
+			continue
+		}
+		activityFiles = append(activityFiles, name)
+	}
+	sort.Strings(activityFiles)
+
+	// Clear the HTTP server's 30s WriteTimeout for large streaming ZIP exports.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	filename := fmt.Sprintf("talus-strava-data-%s.zip", time.Now().Format("2006-01-02"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Cache-Control", "no-store")
+
+	zw := zip.NewWriter(w)
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, flate.BestSpeed)
+	})
+	defer zw.Close()
+
+	ctx := r.Context()
+	for _, name := range activityFiles {
+		if ctx.Err() != nil {
+			return
+		}
+		diskPath := filepath.Join(activitiesDir, name)
+		zipPath := "activities/" + name
+		if err := addFileToZip(zw, diskPath, zipPath); err != nil {
+			log.Printf("[Export] error adding %s to archive: %v\n", name, err)
+			return
+		}
+	}
+
+	// Include non-secret metadata.json if present (checking metadataDir first, then dataDir)
+	for _, dir := range []string{metadataDir, dataDir} {
+		if dir == "" {
+			continue
+		}
+		metaPath := filepath.Join(dir, metadataFilename)
+		if info, err := os.Stat(metaPath); err == nil && !info.IsDir() {
+			_ = addFileToZip(zw, metaPath, metadataFilename)
+			break
+		}
+	}
+
+	// Include non-secret hr-zones.json if present (checking configDir first, then dataDir)
+	for _, dir := range []string{configDir, dataDir} {
+		if dir == "" {
+			continue
+		}
+		hrPath := filepath.Join(dir, hrZonesFilename)
+		if info, err := os.Stat(hrPath); err == nil && !info.IsDir() {
+			_ = addFileToZip(zw, hrPath, hrZonesFilename)
+			break
+		}
 	}
 }
 
@@ -1409,6 +1554,7 @@ type ActivitiesResponseJSON struct {
 	Unit       string             `json:"unit"`
 	Activities []ActivityItemJSON `json:"activities"`
 	Total      int                `json:"total"`
+	Years      []int              `json:"years,omitempty"`
 }
 
 func formatSportType(sportType, actType string) string {
@@ -1493,17 +1639,25 @@ func handleActivitiesAPI(w http.ResponseWriter, r *http.Request) {
 		search = strings.TrimSpace(r.URL.Query().Get("q"))
 	}
 
+	year := 0
+	if yStr := r.URL.Query().Get("year"); yStr != "" {
+		if y, err := strconv.Atoi(yStr); err == nil && y > 0 {
+			year = y
+		}
+	}
+
 	unit := r.URL.Query().Get("unit")
 	if unit == "" {
 		unit = getSystemUnit()
 	}
 
 	store := GetGlobalStore(daemon.dir)
-	activities, total, err := store.GetActivities(limit, sport, search)
+	activities, total, err := store.GetActivitiesFiltered(limit, sport, search, year)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Error retrieving activities: %v", err), http.StatusInternalServerError)
 		return
 	}
+	availableYears, _ := store.GetAvailableYears()
 
 	items := make([]ActivityItemJSON, 0, len(activities))
 	for _, act := range activities {
@@ -1559,6 +1713,7 @@ func handleActivitiesAPI(w http.ResponseWriter, r *http.Request) {
 		Unit:       unit,
 		Activities: items,
 		Total:      total,
+		Years:      availableYears,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1574,12 +1729,46 @@ func handleRoutesPage(w http.ResponseWriter, r *http.Request) {
 	serveHTMLFile(w, "web/routes.html")
 }
 
+func handleYearsAPI(w http.ResponseWriter, r *http.Request) {
+	if daemon == nil {
+		http.Error(w, "server not initialized", http.StatusInternalServerError)
+		return
+	}
+	dir := daemon.dataDir
+	if dir == "" {
+		dir = daemon.dir
+	}
+	store := GetGlobalStore(dir)
+	years, err := store.GetAvailableYears()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Error retrieving years: %v", err), http.StatusInternalServerError)
+		return
+	}
+	if years == nil {
+		years = []int{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"years": years,
+	})
+}
+
 func handleRouteStartsAPI(w http.ResponseWriter, r *http.Request) {
 	if daemon == nil {
 		http.Error(w, "server not initialized", http.StatusInternalServerError)
 		return
 	}
-	starts := DetectFrequentStarts(daemon.dataDir, 5)
+	sport := strings.TrimSpace(r.URL.Query().Get("sport"))
+	if sport == "" {
+		sport = "foot"
+	}
+	year := 0
+	if yStr := r.URL.Query().Get("year"); yStr != "" {
+		if y, err := strconv.Atoi(yStr); err == nil && y > 0 {
+			year = y
+		}
+	}
+	starts := DetectFrequentStartsFiltered(daemon.dataDir, 5, sport, year)
 	if starts == nil {
 		starts = []StartCluster{}
 	}
@@ -1675,6 +1864,9 @@ func StartWebServerWithDirs(dataDir, configDir, metadataDir string, port int, sy
 	mux.HandleFunc("/common.js", func(w http.ResponseWriter, r *http.Request) {
 		serveStaticAsset(w, "web/common.js", "application/javascript; charset=utf-8")
 	})
+	mux.HandleFunc("/selectors.js", func(w http.ResponseWriter, r *http.Request) {
+		serveStaticAsset(w, "web/selectors.js", "application/javascript; charset=utf-8")
+	})
 	mux.HandleFunc("/setup", handleSetupPage)
 	mux.HandleFunc("/setup/auth", handleSetupAuth)
 	mux.HandleFunc("/callback", handleOAuthCallback)
@@ -1685,6 +1877,7 @@ func StartWebServerWithDirs(dataDir, configDir, metadataDir string, port int, sy
 	mux.HandleFunc("/hr-zones", handleHRZonesPage)
 	mux.HandleFunc("/routes", handleRoutesPage)
 	mux.HandleFunc("/api/stats", handleStatsAPI)
+	mux.HandleFunc("/api/years", handleYearsAPI)
 	mux.HandleFunc("/api/yoy", handleYoYVolumeAPI)
 	mux.HandleFunc("/api/shoes", handleShoesAPI)
 	mux.HandleFunc("/api/progress", handleProgressAPI)
@@ -1698,6 +1891,7 @@ func StartWebServerWithDirs(dataDir, configDir, metadataDir string, port int, sy
 	mux.HandleFunc("/api/routes/gpx", handleRouteGPXAPI)
 	mux.HandleFunc("/api/status", handleStatusAPI)
 	mux.HandleFunc("/api/sync", handleTriggerSyncAPI)
+	mux.HandleFunc("/api/export", handleExportRawDataAPI)
 
 	addr := fmt.Sprintf(":%d", port)
 	srv := &http.Server{

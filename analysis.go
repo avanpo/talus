@@ -401,9 +401,10 @@ type TrainingLoadPoint struct {
 
 // SegmentEffortStats represents calculated metrics for a single segment effort, including fatigue adjustments.
 type SegmentEffortStats struct {
-	ID                  int64     `json:"id"`
-	ActivityID          int64     `json:"activity_id"`
-	ActivityName        string    `json:"activity_name"`
+	ID                  int64           `json:"id"`
+	ActivityID          int64           `json:"activity_id"`
+	Activity            *ActivityDetail `json:"-"`
+	ActivityName        string          `json:"activity_name"`
 	Sport               string    `json:"sport"` // "running", "cycling", "skiing"
 	SegmentID           int64     `json:"segment_id"`
 	SegmentName         string    `json:"segment_name"`

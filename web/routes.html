@@ -7,6 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛰️</text></svg>">
     <link rel="stylesheet" href="/common.css">
     <script src="/common.js"></script>
+    <script src="/selectors.js"></script>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
@@ -202,6 +203,20 @@
         .page-intro p {
             color: var(--text-muted);
             font-size: 0.92rem;
+        }
+
+        .controls-card {
+            background-color: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            box-shadow: var(--shadow);
+            padding: 1rem 1.25rem;
+            margin-bottom: 1.25rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+            flex-wrap: wrap;
         }
 
         .builder-grid {
@@ -567,6 +582,7 @@
                 <span class="status-dot" id="statusDot"></span>
                 <span id="statusText">Checking...</span>
             </div>
+            <a href="/api/export" class="btn-export" id="btnExport" download title="Download all raw Strava activity JSON files as a ZIP archive">⬇ Raw Data</a>
             <button class="btn" id="btnSync" onclick="talusTriggerSync()">Sync Now</button>
         </div>
     </div>
@@ -576,6 +592,13 @@
     <div class="page-intro">
         <h1>Personal Trail Route Builder</h1>
         <p>Generate high-elevation loop routes built exclusively from trails you've actually run. Runs on demand with polite CPU &amp; memory limits.</p>
+    </div>
+
+    <div class="controls-card">
+        <div id="talusSelectors"></div>
+        <div style="font-size: 0.84rem; color: var(--text-muted);">
+            Filters frequent starts and historical GPS trail network
+        </div>
     </div>
 
     <div class="builder-grid">
@@ -624,15 +647,6 @@
                     </div>
                 </div>
                 <div class="hint">Overlap counts any trail traversed twice, even in opposite directions.</div>
-            </div>
-
-            <div class="form-group">
-                <label for="sportFilter">Activity Types to Include</label>
-                <select id="sportFilter" class="form-control">
-                    <option value="run" selected>Runs &amp; Trail Runs only</option>
-                    <option value="foot">Runs, Hikes &amp; Walks</option>
-                    <option value="all">All GPS Activities</option>
-                </select>
             </div>
 
             <div class="repeat-box">
@@ -805,19 +819,23 @@ function toggleRepeatInput() {
 
 async function loadFrequentStarts() {
     try {
-        const res = await fetch('/api/routes/starts');
+        const sport = TalusSelectors.getSport();
+        const year = TalusSelectors.getYear();
+        const res = await fetch(`/api/routes/starts?sport=${encodeURIComponent(sport)}&year=${encodeURIComponent(year)}`);
         if (!res.ok) return;
         const data = await res.json();
         const container = document.getElementById('frequentStarts');
-        if (!data.starts || data.starts.length === 0) return;
-
         container.innerHTML = '';
+        if (!data.starts || data.starts.length === 0) {
+            return;
+        }
+
         data.starts.forEach((s, idx) => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'start-chip';
             const label = s.sample_name ? `${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}` : `${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}`;
-            btn.innerHTML = `<span>📍 ${label}</span><span class="count">${s.count} runs</span>`;
+            btn.innerHTML = `<span>📍 ${label}</span><span class="count">${s.count} activities</span>`;
             btn.title = s.sample_name ? `Example: ${s.sample_name}` : 'Frequent start location';
             btn.onclick = () => setStartPoint(s.lat, s.lon, true);
             container.appendChild(btn);
@@ -861,7 +879,8 @@ async function startRouteBuild() {
         tolerance_km: parseFloat(document.getElementById('tolerance').value) || 1,
         max_overlap_pct: parseFloat(document.getElementById('maxOverlap').value),
         min_runs: parseInt(document.getElementById('minRuns').value, 10) || 2,
-        sport_filter: document.getElementById('sportFilter').value,
+        sport_filter: TalusSelectors.getSport(),
+        year: TalusSelectors.getYearInt(),
         allow_repeat_loops: document.getElementById('allowRepeatLoops').checked,
         min_loop_gain_m: parseFloat(document.getElementById('minLoopGain').value) || 400,
         snap_radius_m: parseFloat(document.getElementById('snapRadius').value) || 30,
@@ -1146,6 +1165,9 @@ function renderElevationProfile() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    TalusSelectors.init('talusSelectors', {
+        onChange: () => loadFrequentStarts()
+    });
     talusUpdateStatus();
     setInterval(talusUpdateStatus, 5000);
     initMap();

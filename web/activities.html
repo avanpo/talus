@@ -7,6 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛰️</text></svg>">
     <link rel="stylesheet" href="/common.css">
     <script src="/common.js"></script>
+    <script src="/selectors.js"></script>
     <!-- Leaflet for interactive activity GPS maps -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
@@ -928,6 +929,7 @@
                     <span class="status-dot" id="statusDot"></span>
                     <span id="statusText">Checking...</span>
                 </div>
+                <a href="/api/export" class="btn-export" id="btnExport" download title="Download all raw Strava activity JSON files as a ZIP archive">⬇ Raw Data</a>
                 <button class="btn-sync" id="btnSync" onclick="triggerSync()">Sync Now</button>
             </div>
         </div>
@@ -944,6 +946,9 @@
             </div>
 
             <div class="controls-card">
+                <!-- Shared Sport & Year Selectors -->
+                <div id="talusSelectors"></div>
+
                 <!-- Search box -->
                 <div class="controls-group search-group">
                     <span class="controls-label">Search:</span>
@@ -952,25 +957,6 @@
                         <input type="text" id="searchInput" class="search-input" placeholder="Search activities by name..." autocomplete="off">
                         <button type="button" id="clearSearchBtn" class="search-clear-btn" title="Clear search" style="display: none;" onclick="clearSearch()">&times;</button>
                     </div>
-                </div>
-
-                <!-- Activity Type Filter -->
-                <div class="controls-group">
-                    <span class="controls-label">Type:</span>
-                    <select class="select-input" id="sportSelect" onchange="loadActivities()">
-                        <option value="all" selected>All Activities</option>
-                        <option value="cardio">All Cardio</option>
-                        <option value="run">All Running</option>
-                        <option value="trail">Trail Running</option>
-                        <option value="road">Road Running</option>
-                        <option value="treadmill">Treadmill Running</option>
-                        <option value="hike">Hiking &amp; Walking</option>
-                        <option value="ride">All Cycling</option>
-                        <option value="gravel">Gravel Cycling</option>
-                        <option value="mtb">Mountain Biking</option>
-                        <option value="virtual_ride">Virtual Cycling</option>
-                        <option value="ski_tour">Backcountry Skiing</option>
-                    </select>
                 </div>
 
                 <!-- Limit Filter -->
@@ -1039,6 +1025,7 @@
         let currentMap = null;
         let currentChart = null;
         let searchDebounceTimer = null;
+        let activitiesLoaded = false;
 
         function escapeHtml(str) {
             if (!str) return '';
@@ -1161,12 +1148,13 @@
 
         async function loadActivities() {
             const tbody = document.getElementById('activitiesTableBody');
-            const sport = document.getElementById('sportSelect') ? document.getElementById('sportSelect').value : 'all';
+            const sport = TalusSelectors.getSport();
+            const year = TalusSelectors.getYear();
             const limit = document.getElementById('limitSelect') ? document.getElementById('limitSelect').value : '10';
             const search = document.getElementById('searchInput') ? document.getElementById('searchInput').value.trim() : '';
 
             try {
-                let url = `/api/activities?limit=${encodeURIComponent(limit)}&sport=${encodeURIComponent(sport)}`;
+                let url = `/api/activities?limit=${encodeURIComponent(limit)}&sport=${encodeURIComponent(sport)}&year=${encodeURIComponent(year)}`;
                 if (search) {
                     url += `&search=${encodeURIComponent(search)}`;
                 }
@@ -1174,6 +1162,11 @@
                 const res = await fetch(url);
                 if (!res.ok) throw new Error('API error ' + res.status);
                 const data = await res.json();
+                activitiesLoaded = true;
+
+                if (data.years && data.years.length > 0) {
+                    TalusSelectors.setYears(data.years);
+                }
 
                 const activities = data.activities || [];
                 const total = data.total || 0;
@@ -1292,6 +1285,9 @@
 
             document.getElementById('activityDetailView').style.display = 'none';
             document.getElementById('activitiesListView').style.display = 'block';
+            if (!activitiesLoaded) {
+                loadActivities();
+            }
             window.scrollTo({ top: 0, behavior: 'smooth' });
         }
 
@@ -1922,6 +1918,11 @@
                 console.error(e);
             }
         }
+
+        // Initialize shared selectors (default: All Running, 2026)
+        TalusSelectors.init('talusSelectors', {
+            onChange: () => loadActivities()
+        });
 
         // Initialize: check if an activity ID is in the query string
         const initialParams = new URLSearchParams(window.location.search);

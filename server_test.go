@@ -1,8 +1,11 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1157,5 +1160,334 @@ func TestServer_SeparatedDirectories(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "metadata.json")); err == nil {
 		t.Errorf("metadata.json should not exist in dataDir")
+	}
+}
+
+func TestServer_SharedSelectorsAndUnifiedFilters(t *testing.T) {
+	tmpDir := t.TempDir()
+	actsDir := filepath.Join(tmpDir, "activities")
+	if err := os.MkdirAll(actsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveConfig(tmpDir, &Config{
+		ClientID:     "id",
+		ClientSecret: "secret",
+		AccessToken:  "tok",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	activities := []ActivityDetail{
+		{
+			ID:                 9001,
+			Name:               "2025 Road Run",
+			Type:               "Run",
+			SportType:          "Run",
+			StartDate:          time.Date(2025, 6, 10, 8, 0, 0, 0, time.UTC),
+			Distance:           10000,
+			MovingTime:         3000,
+			TotalElevationGain: 50,
+			AverageHeartrate:   150,
+			MaxHeartrate:       175,
+		},
+		{
+			ID:                 9002,
+			Name:               "2026 Trail Run",
+			Type:               "Run",
+			SportType:          "TrailRun",
+			StartDate:          time.Date(2026, 4, 15, 8, 0, 0, 0, time.UTC),
+			Distance:           12000,
+			MovingTime:         4200,
+			TotalElevationGain: 600,
+			AverageHeartrate:   152,
+			MaxHeartrate:       182,
+		},
+		{
+			ID:                 9003,
+			Name:               "2026 Gravel Ride",
+			Type:               "Ride",
+			SportType:          "GravelRide",
+			StartDate:          time.Date(2026, 5, 2, 9, 0, 0, 0, time.UTC),
+			Distance:           40000,
+			MovingTime:         5400,
+			TotalElevationGain: 500,
+			AverageHeartrate:   140,
+			MaxHeartrate:       170,
+		},
+	}
+	for _, a := range activities {
+		raw, _ := json.Marshal(a)
+		// Also attach start_latlng for route starts testing
+		var m map[string]interface{}
+		_ = json.Unmarshal(raw, &m)
+		if a.ID == 9001 {
+			m["start_latlng"] = []float64{40.01, -105.27}
+		} else if a.ID == 9002 {
+			m["start_latlng"] = []float64{40.05, -105.30}
+		} else {
+			m["start_latlng"] = []float64{40.10, -105.35}
+		}
+		out, _ := json.Marshal(m)
+		if err := os.WriteFile(filepath.Join(actsDir, fmt.Sprintf("%d.json", a.ID)), out, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	globalStoreMu.Lock()
+	globalStore = nil
+	globalStoreMu.Unlock()
+	daemon = newSyncDaemon(tmpDir, time.Hour, time.Hour, true)
+
+	// 1. Verify all 5 pages reference /selectors.js and #talusSelectors without duplicate selector elements
+	pages := []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"/", handleVolumePage},
+		{"/activities", handleActivitiesPage},
+		{"/progress", handleProgressPage},
+		{"/hr-zones", handleHRZonesPage},
+		{"/routes", handleRoutesPage},
+	}
+	for _, p := range pages {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, p.path, nil)
+		p.handler(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s returned status %d, expected 200", p.path, w.Code)
+		}
+		body := w.Body.String()
+		if !strings.Contains(body, `src="/selectors.js"`) {
+			t.Errorf("%s missing /selectors.js script include", p.path)
+		}
+		if !strings.Contains(body, `id="talusSelectors"`) {
+			t.Errorf("%s missing #talusSelectors container", p.path)
+		}
+		if strings.Contains(body, `<select id="sportSelect"`) || strings.Contains(body, `id="sportFilter"`) {
+			t.Errorf("%s still contains hardcoded sport selector markup", p.path)
+		}
+	}
+
+	// 2. Verify /selectors.js defaults to "run" ("All Running") and "2026"
+	wSel := httptest.NewRecorder()
+	serveStaticAsset(wSel, "web/selectors.js", "application/javascript; charset=utf-8")
+	if wSel.Code != http.StatusOK {
+		t.Fatalf("selectors.js returned %d", wSel.Code)
+	}
+	selBody := wSel.Body.String()
+	if !strings.Contains(selBody, "DEFAULT_SPORT = 'run'") || !strings.Contains(selBody, "DEFAULT_YEAR = '2026'") || !strings.Contains(selBody, "All Running") {
+		t.Errorf("selectors.js missing expected defaults ('run' / 'All Running' and '2026')")
+	}
+
+	// 3. Verify /api/years returns both 2026 and 2025
+	wYears := httptest.NewRecorder()
+	handleYearsAPI(wYears, httptest.NewRequest(http.MethodGet, "/api/years", nil))
+	if wYears.Code != http.StatusOK {
+		t.Fatalf("/api/years returned %d", wYears.Code)
+	}
+	var yearsResp struct {
+		Years []int `json:"years"`
+	}
+	if err := json.Unmarshal(wYears.Body.Bytes(), &yearsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(yearsResp.Years) != 2 || yearsResp.Years[0] != 2026 || yearsResp.Years[1] != 2025 {
+		t.Errorf("expected years [2026 2025], got %v", yearsResp.Years)
+	}
+
+	// 4. Verify /api/activities supports year + sport filtering and returns years
+	wAct := httptest.NewRecorder()
+	handleActivitiesAPI(wAct, httptest.NewRequest(http.MethodGet, "/api/activities?sport=run&year=2026", nil))
+	var actResp ActivitiesResponseJSON
+	if err := json.Unmarshal(wAct.Body.Bytes(), &actResp); err != nil {
+		t.Fatal(err)
+	}
+	if actResp.Total != 1 || len(actResp.Activities) != 1 || actResp.Activities[0].ID != 9002 {
+		t.Errorf("expected only 2026 run (9002), got total=%d acts=%+v", actResp.Total, actResp.Activities)
+	}
+	if len(actResp.Years) != 2 {
+		t.Errorf("expected years in activities response, got %v", actResp.Years)
+	}
+
+	// 5. Verify /api/progress supports granular sport filters (trail, gravel) + year
+	wProg := httptest.NewRecorder()
+	handleProgressAPI(wProg, httptest.NewRequest(http.MethodGet, "/api/progress?sport=trail&year=2026", nil))
+	var progResp ProgressResponse
+	if err := json.Unmarshal(wProg.Body.Bytes(), &progResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(progResp.Runs) != 1 || progResp.Runs[0].ID != 9002 {
+		t.Errorf("expected 1 trail run (9002) in progress API, got %+v", progResp.Runs)
+	}
+
+	wProgGravel := httptest.NewRecorder()
+	handleProgressAPI(wProgGravel, httptest.NewRequest(http.MethodGet, "/api/progress?sport=gravel&year=2026", nil))
+	var progGravel ProgressResponse
+	if err := json.Unmarshal(wProgGravel.Body.Bytes(), &progGravel); err != nil {
+		t.Fatal(err)
+	}
+	if len(progGravel.Runs) != 1 || progGravel.Runs[0].ID != 9003 {
+		t.Errorf("expected 1 gravel ride (9003) in progress API, got %+v", progGravel.Runs)
+	}
+
+	// 6. Verify /api/hr-zones supports unified sport filters (run, trail, gravel) + year
+	wHR := httptest.NewRecorder()
+	handleHRZonesAPI(wHR, httptest.NewRequest(http.MethodGet, "/api/hr-zones?sport=run&year=2026", nil))
+	var hrResp HRZonesResponseJSON
+	if err := json.Unmarshal(wHR.Body.Bytes(), &hrResp); err != nil {
+		t.Fatal(err)
+	}
+	if hrResp.Sport != "running" || hrResp.EstimationMeta.ActivitiesAnalyzed != 1 {
+		t.Errorf("expected sport=running and 1 activity for run/2026, got sport=%s analyzed=%d", hrResp.Sport, hrResp.EstimationMeta.ActivitiesAnalyzed)
+	}
+
+	wHRTrail := httptest.NewRecorder()
+	handleHRZonesAPI(wHRTrail, httptest.NewRequest(http.MethodGet, "/api/hr-zones?sport=gravel&year=2026", nil))
+	var hrGravel HRZonesResponseJSON
+	if err := json.Unmarshal(wHRTrail.Body.Bytes(), &hrGravel); err != nil {
+		t.Fatal(err)
+	}
+	if hrGravel.Sport != "gravel" || hrGravel.EstimationMeta.ActivitiesAnalyzed != 1 {
+		t.Errorf("expected sport=gravel and 1 activity, got sport=%s analyzed=%d", hrGravel.Sport, hrGravel.EstimationMeta.ActivitiesAnalyzed)
+	}
+
+	// 7. Verify /api/routes/starts supports sport + year filters
+	wStarts := httptest.NewRecorder()
+	handleRouteStartsAPI(wStarts, httptest.NewRequest(http.MethodGet, "/api/routes/starts?sport=run&year=2026", nil))
+	var startsResp struct {
+		Starts []StartCluster `json:"starts"`
+	}
+	if err := json.Unmarshal(wStarts.Body.Bytes(), &startsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(startsResp.Starts) != 1 || startsResp.Starts[0].SampleName != "2026 Trail Run" {
+		t.Errorf("expected 1 start for run/2026 ('2026 Trail Run'), got %+v", startsResp.Starts)
+	}
+}
+
+func TestServer_ExportRawDataAPI(t *testing.T) {
+	tmpDir := t.TempDir()
+	actsDir := filepath.Join(tmpDir, "activities")
+	if err := os.MkdirAll(actsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write OAuth config (must NEVER be included in export)
+	if err := SaveConfig(tmpDir, &Config{
+		ClientID:     "secret-client-id",
+		ClientSecret: "super-secret-value",
+		AccessToken:  "secret-access-token",
+		RefreshToken: "secret-refresh-token",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveMetadata(tmpDir, &Metadata{TotalActivities: 2, LastSyncTime: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveHRZones(tmpDir, &SavedHRZonesConfig{
+		ZonesBySport: map[string][]HRZone{
+			"running": {
+				{Zone: 1, Name: "Z1", Min: 100, Max: 120},
+				{Zone: 2, Name: "Z2", Min: 121, Max: 140},
+				{Zone: 3, Name: "Z3", Min: 141, Max: 155},
+				{Zone: 4, Name: "Z4", Min: 156, Max: 170},
+				{Zone: 5, Name: "Z5", Min: 171, Max: 190},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw1 := []byte(`{"id":101,"name":"Morning Run","streams":{"heartrate":{"data":[140,145]}}}`)
+	raw2 := []byte(`{"id":102,"name":"Trail Loop","streams":{"altitude":{"data":[1600,1650]}}}`)
+	if err := os.WriteFile(filepath.Join(actsDir, "101.json"), raw1, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(actsDir, "102.json"), raw2, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Hidden and non-json files in activities/ should be skipped
+	_ = os.WriteFile(filepath.Join(actsDir, ".hidden.json"), []byte(`{}`), 0644)
+	_ = os.WriteFile(filepath.Join(actsDir, "notes.txt"), []byte(`ignore`), 0644)
+
+	daemon = newSyncDaemon(tmpDir, time.Hour, time.Hour, true)
+
+	// 1. Method not allowed on POST
+	wPost := httptest.NewRecorder()
+	handleExportRawDataAPI(wPost, httptest.NewRequest(http.MethodPost, "/api/export", nil))
+	if wPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/export, got %d", wPost.Code)
+	}
+
+	// 2. GET /api/export returns valid ZIP archive with raw JSON and without secrets
+	w := httptest.NewRecorder()
+	handleExportRawDataAPI(w, httptest.NewRequest(http.MethodGet, "/api/export", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for GET /api/export, got %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Errorf("expected Content-Type application/zip, got %q", ct)
+	}
+	if cd := w.Header().Get("Content-Disposition"); !strings.Contains(cd, "talus-strava-data-") || !strings.Contains(cd, ".zip") {
+		t.Errorf("unexpected Content-Disposition: %q", cd)
+	}
+
+	zipBytes := w.Body.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("failed to open exported zip: %v", err)
+	}
+
+	files := make(map[string][]byte)
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("failed to open zip entry %s: %v", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("failed to read zip entry %s: %v", f.Name, err)
+		}
+		files[f.Name] = data
+	}
+
+	if !bytes.Equal(files["activities/101.json"], raw1) {
+		t.Errorf("activities/101.json content mismatch: got %q", string(files["activities/101.json"]))
+	}
+	if !bytes.Equal(files["activities/102.json"], raw2) {
+		t.Errorf("activities/102.json content mismatch: got %q", string(files["activities/102.json"]))
+	}
+	if _, ok := files["metadata.json"]; !ok {
+		t.Errorf("expected metadata.json in export archive")
+	}
+	if _, ok := files["hr-zones.json"]; !ok {
+		t.Errorf("expected hr-zones.json in export archive")
+	}
+	for name, content := range files {
+		if strings.Contains(name, "talus-config") || strings.Contains(name, ".hidden") || strings.Contains(name, "notes.txt") {
+			t.Errorf("unexpected file included in export: %s", name)
+		}
+		if bytes.Contains(content, []byte("super-secret-value")) || bytes.Contains(content, []byte("secret-refresh-token")) {
+			t.Errorf("OAuth secret leaked in zip entry %s", name)
+		}
+	}
+
+	// 3. Verify all 5 pages contain the Raw Data download button
+	pages := []http.HandlerFunc{
+		handleVolumePage,
+		handleActivitiesPage,
+		handleProgressPage,
+		handleHRZonesPage,
+		handleRoutesPage,
+	}
+	for i, h := range pages {
+		wp := httptest.NewRecorder()
+		h(wp, httptest.NewRequest(http.MethodGet, "/", nil))
+		if !strings.Contains(wp.Body.String(), `href="/api/export"`) {
+			t.Errorf("page handler %d missing Raw Data download link (/api/export)", i)
+		}
 	}
 }

@@ -29,3 +29,101 @@
 .clickable-row:hover {
     background-color: #f8fafc;
 }
+
+/* Shared Sport & Year Selectors */
+.talus-selectors {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.85rem;
+    flex-wrap: wrap;
+}
+
+.talus-selector-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin: 0;
+}
+
+.talus-selector-label {
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.talus-select {
+    background-color: var(--bg-card);
+    color: var(--text-main);
+    border: 1px solid var(--border);
+    padding: 0.45rem 0.85rem;
+    border-radius: 6px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    outline: none;
+    cursor: pointer;
+    min-width: 0;
+    width: auto;
+    transition: border-color 0.15s ease;
+}
+
+.talus-select:focus {
+    border-color: var(--primary);
+}
+
+.talus-select-sport {
+    min-width: 170px;
+}
+
+.talus-select-year {
+    min-width: 110px;
+}
+
+@media (max-width: 768px) {
+    .talus-selectors {
+        width: 100%;
+        gap: 0.6rem;
+    }
+    .talus-selector-item {
+        flex: 1 1 140px;
+    }
+    .talus-select {
+        flex: 1 1 auto;
+        min-width: 0;
+        width: 100%;
+        max-width: 100%;
+    }
+}
+
+/* Header Raw Data Download Button */
+.btn-export {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background-color: var(--bg-card);
+    color: var(--text-main);
+    border: 1px solid var(--border);
+    padding: 0.4rem 0.85rem;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+}
+
+.btn-export:hover {
+    background-color: var(--bg-subtle);
+    border-color: var(--border-light);
+    color: var(--primary);
+}
+
+@media (max-width: 768px) {
+    .btn-export {
+        font-size: 0.78rem;
+        padding: 0.38rem 0.7rem;
+    }
+}

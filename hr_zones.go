@@ -65,16 +65,37 @@ var defaultZoneNames = []string{
 
 // IsValidHRSport reports whether sport is a supported HR zones filter.
 func IsValidHRSport(sport string) bool {
-	return sport == "all" || sport == "running" || sport == "cycling"
+	s := strings.ToLower(strings.TrimSpace(sport))
+	switch s {
+	case "all", "all_sports", "running", "run", "cycling", "ride", "bike",
+		"cardio", "all_cardio", "trail", "road", "treadmill", "hike",
+		"gravel", "mtb", "virtual_ride", "ski_tour", "ski", "skiing", "backcountry_ski":
+		return true
+	default:
+		return false
+	}
 }
 
-// NormalizeHRSport normalizes the sport query parameter to "all", "running", or "cycling".
+// NormalizeHRSport normalizes the sport query parameter to a canonical HR zones sport key.
+// Aliases "run" -> "running" and "ride" -> "cycling" preserve backwards compatibility with saved HR zones.
 func NormalizeHRSport(sport string) string {
 	s := strings.ToLower(strings.TrimSpace(sport))
-	if IsValidHRSport(s) {
+	switch s {
+	case "", "all", "all_sports":
+		return "all"
+	case "run", "running":
+		return "running"
+	case "ride", "bike", "cycling":
+		return "cycling"
+	case "cardio", "all_cardio":
+		return "cardio"
+	case "trail", "road", "treadmill", "hike", "gravel", "mtb", "virtual_ride", "ski_tour":
 		return s
+	case "ski", "skiing", "backcountry_ski":
+		return "ski_tour"
+	default:
+		return "all"
 	}
-	return "all"
 }
 
 // LoadHRZones reads saved custom HR zones from dir.
