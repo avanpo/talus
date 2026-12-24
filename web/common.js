@@ -50,3 +50,36 @@ function openActivityDetail(activityId) {
     if (!activityId) return;
     window.location.href = `/activities?id=${encodeURIComponent(activityId)}`;
 }
+
+function talusToggleHeaderMenu(event) {
+    if (event) event.stopPropagation();
+    const menu = (event && event.currentTarget && event.currentTarget.closest('.header-menu')) || document.getElementById('headerActionsMenu');
+    if (!menu) return;
+    const isOpen = menu.classList.toggle('open');
+    const trigger = menu.querySelector('.header-menu-trigger');
+    if (trigger) {
+        trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    }
+}
+
+function talusCloseHeaderMenu() {
+    document.querySelectorAll('.header-menu.open').forEach((menu) => {
+        menu.classList.remove('open');
+        const trigger = menu.querySelector('.header-menu-trigger');
+        if (trigger) {
+            trigger.setAttribute('aria-expanded', 'false');
+        }
+    });
+}
+
+document.addEventListener('click', (event) => {
+    if (!event.target || !event.target.closest || !event.target.closest('.header-menu')) {
+        talusCloseHeaderMenu();
+    }
+});
+
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+        talusCloseHeaderMenu();
+    }
+});

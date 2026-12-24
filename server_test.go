@@ -1475,7 +1475,7 @@ func TestServer_ExportRawDataAPI(t *testing.T) {
 		}
 	}
 
-	// 3. Verify all 5 pages contain the Raw Data download button
+	// 3. Verify all 5 pages contain the header actions dropdown with Sync Now and Raw Data download
 	pages := []http.HandlerFunc{
 		handleVolumePage,
 		handleActivitiesPage,
@@ -1486,8 +1486,61 @@ func TestServer_ExportRawDataAPI(t *testing.T) {
 	for i, h := range pages {
 		wp := httptest.NewRecorder()
 		h(wp, httptest.NewRequest(http.MethodGet, "/", nil))
-		if !strings.Contains(wp.Body.String(), `href="/api/export"`) {
+		body := wp.Body.String()
+		if !strings.Contains(body, `id="headerActionsDropdown"`) {
+			t.Errorf("page handler %d missing header actions dropdown", i)
+		}
+		if !strings.Contains(body, `id="btnSync"`) {
+			t.Errorf("page handler %d missing Sync Now button inside header dropdown", i)
+		}
+		if !strings.Contains(body, `href="/api/export"`) {
 			t.Errorf("page handler %d missing Raw Data download link (/api/export)", i)
 		}
+	}
+
+	// 4. Verify single-activity export endpoint (/api/activity/export)
+	wActPost := httptest.NewRecorder()
+	handleExportActivityAPI(wActPost, httptest.NewRequest(http.MethodPost, "/api/activity/export?id=101", nil))
+	if wActPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/activity/export, got %d", wActPost.Code)
+	}
+
+	for _, badQuery := range []string{"", "?id=", "?id=abc", "?id=-1", "?id=0", "?id=../101"} {
+		wBad := httptest.NewRecorder()
+		handleExportActivityAPI(wBad, httptest.NewRequest(http.MethodGet, "/api/activity/export"+badQuery, nil))
+		if wBad.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for /api/activity/export%s, got %d", badQuery, wBad.Code)
+		}
+	}
+
+	wMissing := httptest.NewRecorder()
+	handleExportActivityAPI(wMissing, httptest.NewRequest(http.MethodGet, "/api/activity/export?id=999999", nil))
+	if wMissing.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for nonexistent activity, got %d", wMissing.Code)
+	}
+
+	wAct := httptest.NewRecorder()
+	handleExportActivityAPI(wAct, httptest.NewRequest(http.MethodGet, "/api/activity/export?id=101", nil))
+	if wAct.Code != http.StatusOK {
+		t.Fatalf("expected 200 for GET /api/activity/export?id=101, got %d", wAct.Code)
+	}
+	if ct := wAct.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", ct)
+	}
+	if cd := wAct.Header().Get("Content-Disposition"); cd != `attachment; filename="talus-activity-101.json"` {
+		t.Errorf("unexpected Content-Disposition: %q", cd)
+	}
+	if cc := wAct.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("expected Cache-Control no-store, got %q", cc)
+	}
+	if !bytes.Equal(wAct.Body.Bytes(), raw1) {
+		t.Errorf("exported activity JSON mismatch: got %q, want %q", wAct.Body.String(), string(raw1))
+	}
+
+	// 5. Verify activities page contains the single-activity download link in detail view
+	wActPage := httptest.NewRecorder()
+	handleActivitiesPage(wActPage, httptest.NewRequest(http.MethodGet, "/activities", nil))
+	if !strings.Contains(wActPage.Body.String(), `/api/activity/export?id=`) {
+		t.Errorf("activities page missing single-activity export link (/api/activity/export?id=)")
 	}
 }

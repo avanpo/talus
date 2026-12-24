@@ -638,8 +638,16 @@
                     <span class="status-dot" id="statusDot"></span>
                     <span id="statusText">Checking...</span>
                 </div>
-                <a href="/api/export" class="btn-export" id="btnExport" download title="Download all raw Strava activity JSON files as a ZIP archive">⬇ Raw Data</a>
-                <button class="btn-sync" id="btnSync" onclick="triggerSync()">Sync Now</button>
+                <div class="header-menu" id="headerActionsMenu">
+                    <button type="button" class="header-menu-trigger" id="btnActionsMenu" aria-haspopup="true" aria-expanded="false" aria-controls="headerActionsDropdown" onclick="talusToggleHeaderMenu(event)">
+                        <span>Actions</span>
+                        <span class="header-menu-caret" aria-hidden="true">▾</span>
+                    </button>
+                    <div class="header-menu-dropdown" id="headerActionsDropdown" role="menu">
+                        <button type="button" class="header-menu-item header-menu-item-sync" id="btnSync" role="menuitem" onclick="talusCloseHeaderMenu(); triggerSync()">Sync Now</button>
+                        <a href="/api/export" class="header-menu-item header-menu-item-export" id="btnExport" role="menuitem" download title="Download all raw Strava activity JSON files as a ZIP archive" onclick="talusCloseHeaderMenu()">Download Raw Data</a>
+                    </div>
+                </div>
             </div>
         </div>
     </header>
@@ -1383,24 +1391,44 @@
                 const data = await res.json();
                 const dot = document.getElementById('statusDot');
                 const text = document.getElementById('statusText');
+                const btn = document.getElementById('btnSync');
                 if (data.is_syncing) {
                     dot.className = 'status-dot syncing';
                     text.textContent = 'Syncing...';
+                    if (btn) {
+                        btn.disabled = true;
+                        btn.innerText = 'Syncing...';
+                    }
                 } else if (data.last_sync_error) {
                     dot.className = 'status-dot error';
                     text.textContent = 'Sync Error';
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerText = 'Sync Now';
+                    }
                 } else {
                     dot.className = 'status-dot';
                     text.textContent = `${data.total_activities || 0} activities`;
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerText = 'Sync Now';
+                    }
                 }
             } catch (e) {}
         }
 
         async function triggerSync() {
+            const btn = document.getElementById('btnSync');
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = 'Starting...';
+            }
             try {
                 await fetch('/api/sync', { method: 'POST' });
+                setTimeout(refreshStatus, 500);
+            } catch (e) {
                 refreshStatus();
-            } catch (e) {}
+            }
         }
 
         document.addEventListener('DOMContentLoaded', () => {

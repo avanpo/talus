@@ -1180,6 +1180,55 @@ func handleExportRawDataAPI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleExportActivityAPI downloads the raw Strava JSON file for a single activity by ID.
+func handleExportActivityAPI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if daemon == nil {
+		http.Error(w, "server not initialized", http.StatusInternalServerError)
+		return
+	}
+
+	idStr := strings.TrimSpace(r.URL.Query().Get("id"))
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "Invalid activity id", http.StatusBadRequest)
+		return
+	}
+
+	dataDir := daemon.dataDir
+	if dataDir == "" {
+		dataDir = daemon.dir
+	}
+
+	filePath := filepath.Join(dataDir, "activities", fmt.Sprintf("%d.json", id))
+	f, err := os.Open(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			http.Error(w, fmt.Sprintf("Activity %d not found", id), http.StatusNotFound)
+			return
+		}
+		http.Error(w, fmt.Sprintf("Failed to open activity %d: %v", id, err), http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		http.Error(w, fmt.Sprintf("Activity %d not found", id), http.StatusNotFound)
+		return
+	}
+
+	filename := fmt.Sprintf("talus-activity-%d.json", id)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.Copy(w, f)
+}
+
 type SetupPageData struct {
 	ClientID     string
 	ClientSecret string
@@ -1884,6 +1933,7 @@ func StartWebServerWithDirs(dataDir, configDir, metadataDir string, port int, sy
 	mux.HandleFunc("/api/hr-zones", handleHRZonesAPI)
 	mux.HandleFunc("/api/activities", handleActivitiesAPI)
 	mux.HandleFunc("/api/activity", handleActivityDetailAPI)
+	mux.HandleFunc("/api/activity/export", handleExportActivityAPI)
 	mux.HandleFunc("/api/routes/starts", handleRouteStartsAPI)
 	mux.HandleFunc("/api/routes/build", handleRouteBuildAPI)
 	mux.HandleFunc("/api/routes/status", handleRouteStatusAPI)

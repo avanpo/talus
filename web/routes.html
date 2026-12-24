@@ -582,8 +582,16 @@
                 <span class="status-dot" id="statusDot"></span>
                 <span id="statusText">Checking...</span>
             </div>
-            <a href="/api/export" class="btn-export" id="btnExport" download title="Download all raw Strava activity JSON files as a ZIP archive">⬇ Raw Data</a>
-            <button class="btn" id="btnSync" onclick="talusTriggerSync()">Sync Now</button>
+            <div class="header-menu" id="headerActionsMenu">
+                <button type="button" class="header-menu-trigger" id="btnActionsMenu" aria-haspopup="true" aria-expanded="false" aria-controls="headerActionsDropdown" onclick="talusToggleHeaderMenu(event)">
+                    <span>Actions</span>
+                    <span class="header-menu-caret" aria-hidden="true">▾</span>
+                </button>
+                <div class="header-menu-dropdown" id="headerActionsDropdown" role="menu">
+                    <button type="button" class="header-menu-item header-menu-item-sync" id="btnSync" role="menuitem" onclick="talusCloseHeaderMenu(); talusTriggerSync()">Sync Now</button>
+                    <a href="/api/export" class="header-menu-item header-menu-item-export" id="btnExport" role="menuitem" download title="Download all raw Strava activity JSON files as a ZIP archive" onclick="talusCloseHeaderMenu()">Download Raw Data</a>
+                </div>
+            </div>
         </div>
     </div>
 </header>
