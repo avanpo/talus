@@ -123,3 +123,35 @@ go run . sync /path/to/data --force
 - **Cardiovascular Efficiency Factor (EF):** Tracks meters moved per heartbeat (`Speed / Avg HR`). Scatter plot with a 5-run rolling average trendline to identify aerobic conditioning gains.
 - **Aerobic Decoupling ($Pa:Hr$):** Evaluates cardiac drift between the 1st half and 2nd half of steady-state runs (target $< 5\%$).
 - **Repeated Route Progressions:** Automatically clusters activities matching the same GPS route and tracks date-by-date pace, HR, and efficiency improvements over identical terrain.
+
+---
+
+## Export API
+
+External programs can pull full or incremental backups of raw Strava activity
+JSON files (excluding `.talus-config.json`):
+
+```bash
+# Full archive (all activities + metadata.json + hr-zones.json):
+curl -D headers.txt -o talus-full.zip http://localhost:8080/api/export
+
+# Incremental archive (only activities added or updated at/after timestamp):
+# Accepts RFC3339/RFC3339Nano, Unix seconds, or YYYY-MM-DD (UTC).
+# Use the previous response's X-Talus-Export-Timestamp header or
+# metadata.json's last_sync_time:
+curl -o talus-delta.zip \
+  "http://localhost:8080/api/export?since=2026-12-28T05:30:00Z"
+
+# Single activity raw JSON:
+curl -o activity.json "http://localhost:8080/api/activity/export?id=123456789"
+```
+
+Responses from `/api/export` include:
+- `X-Talus-Export-Timestamp`: UTC RFC3339 timestamp captured before scanning,
+  safe to pass as `?since=` on the next incremental pull.
+- `X-Talus-Export-Count`: Number of activity JSON files included in the ZIP.
+
+Machine-readable API discovery endpoints for agents and tools:
+- `GET /llms.txt`: Plain-Markdown guide with incremental sync instructions.
+- `GET /openapi.json`: OpenAPI 3.0 specification (also linked from HTML pages
+  via `<link rel="describedby">`).

@@ -1,0 +1,202 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "talus API",
+    "version": "1.0.0",
+    "description": "Self-hosted Strava telemetry backup and analytics API."
+  },
+  "paths": {
+    "/api/export": {
+      "get": {
+        "summary": "Export raw Strava activity JSON files as a ZIP archive",
+        "description": "Streams activities/<id>.json plus metadata.json and hr-zones.json. Pass ?since=<timestamp> for incremental syncs.",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Include only activities modified at or after this time (RFC3339/RFC3339Nano, Unix seconds, or YYYY-MM-DD UTC).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ZIP archive of matching raw activity JSON files",
+            "headers": {
+              "X-Talus-Export-Timestamp": {
+                "description": "UTC RFC3339 cursor captured before scanning; pass as ?since= on the next pull.",
+                "schema": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "X-Talus-Export-Count": {
+                "description": "Number of activity JSON files in the ZIP.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid since timestamp"
+          }
+        }
+      }
+    },
+    "/api/activity/export": {
+      "get": {
+        "summary": "Download raw Strava JSON for a single activity",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "description": "Numeric Strava activity ID",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw Strava activity JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid activity ID"
+          },
+          "404": {
+            "description": "Activity not found"
+          }
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "summary": "Get sync daemon status and metadata summary",
+        "responses": {
+          "200": {
+            "description": "Daemon sync status JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sync": {
+      "post": {
+        "summary": "Trigger a background incremental Strava sync",
+        "responses": {
+          "200": {
+            "description": "Sync status JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activities": {
+      "get": {
+        "summary": "List summarized activities",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Max activities to return, or 'all'",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sport",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Activity list JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activity": {
+      "get": {
+        "summary": "Get parsed detail summary for a single activity",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Parsed activity detail JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Activity not found"
+          }
+        }
+      }
+    }
+  }
+}

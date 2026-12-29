@@ -1,0 +1,54 @@
+# talus
+
+Self-hosted Strava endurance telemetry backup and analytics server.
+OpenAPI 3.0 specification: `/openapi.json`
+
+## Incremental Raw Data Export (Recommended for External Sync)
+
+- `GET /api/export`
+  Streams a ZIP archive of raw Strava activity JSON files under
+  `activities/<id>.json`, plus `metadata.json` and `hr-zones.json`.
+  OAuth credentials (`.talus-config.json`) are never included.
+
+- `GET /api/export?since=<timestamp>`
+  Incremental export: includes only `activities/<id>.json` files modified
+  at or after `<timestamp>` (catches both newly synced and edited
+  activities), plus the latest `metadata.json` and `hr-zones.json`.
+  Accepted `<timestamp>` formats:
+  - RFC3339 / RFC3339Nano (e.g. `2026-12-28T05:30:00Z`)
+  - Unix epoch seconds (e.g. `1798435800`)
+  - UTC date `YYYY-MM-DD` (e.g. `2026-12-28`)
+  Returns `400 Bad Request` for invalid timestamps.
+
+### Export Response Headers
+
+- `X-Talus-Export-Timestamp`: UTC RFC3339 timestamp captured before
+  scanning. Pass this value as `?since=` on the next incremental pull.
+- `X-Talus-Export-Count`: Number of activity JSON files in the ZIP
+  (`0` if nothing changed; archive still contains `metadata.json` and
+  `hr-zones.json`).
+
+### Incremental Sync Recipe
+
+1. Initial pull:
+   `curl -D headers.txt -o full.zip http://<host>/api/export`
+2. Save `X-Talus-Export-Timestamp` from `headers.txt` (or
+   `last_sync_time` from `metadata.json`).
+3. Subsequent pulls:
+   `curl -D headers.txt -o delta.zip "http://<host>/api/export?since=<ts>"`
+4. Unzip over your local directory (`unzip -o delta.zip`) if
+   `X-Talus-Export-Count` is greater than `0`.
+
+## Other Useful Endpoints
+
+- `GET /api/activity/export?id=<id>`
+  Download the raw Strava JSON file for a single activity by numeric ID.
+- `GET /api/status`
+  JSON sync daemon status (`is_syncing`, `last_sync_time`,
+  `total_activities`).
+- `POST /api/sync`
+  Trigger a background incremental sync from Strava.
+- `GET /api/activities?limit=<n|all>&sport=<sport>&search=<query>`
+  List summarized activities as JSON.
+- `GET /api/activity?id=<id>`
+  Parsed activity detail summary as JSON.

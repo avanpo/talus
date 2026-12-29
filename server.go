@@ -1082,16 +1082,55 @@ func addFileToZip(zw *zip.Writer, diskPath, zipPath string) error {
 	return err
 }
 
-// handleExportRawDataAPI streams all raw Strava activity JSON files (plus non-secret metadata/HR zones)
-// as a ZIP archive. OAuth credentials and tokens (.talus-config.json) are strictly excluded.
+// parseSinceParam parses an optional "since" query parameter as RFC3339 /
+// RFC3339Nano, Unix epoch seconds, or YYYY-MM-DD (UTC).
+func parseSinceParam(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	if sec, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return time.Unix(sec, 0).UTC(), nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf(
+		"invalid since timestamp %q (use RFC3339, unix seconds, or YYYY-MM-DD)",
+		raw,
+	)
+}
+
+// handleExportRawDataAPI streams raw Strava activity JSON files (plus
+// non-secret metadata/HR zones) as a ZIP archive. OAuth credentials and tokens
+// (.talus-config.json) are strictly excluded.
+//
+// Pass ?since=<timestamp> (RFC3339/RFC3339Nano, Unix seconds, or YYYY-MM-DD)
+// to export only activity files modified at or after that time, enabling
+// incremental syncs for external programs.
 func handleExportRawDataAPI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if daemon == nil {
-		http.Error(w, "server not initialized", http.StatusInternalServerError)
+		http.Error(
+			w, "server not initialized", http.StatusInternalServerError,
+		)
 		return
+	}
+
+	var since time.Time
+	hasSince := false
+	rawSince := strings.TrimSpace(r.URL.Query().Get("since"))
+	if rawSince != "" {
+		parsed, err := parseSinceParam(rawSince)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		since = parsed
+		hasSince = true
 	}
 
 	dataDir := daemon.dataDir
@@ -1107,10 +1146,18 @@ func handleExportRawDataAPI(w http.ResponseWriter, r *http.Request) {
 		metadataDir = configDir
 	}
 
+	// Capture export timestamp before scanning (truncated to whole seconds so
+	// filesystems with 1s mtime granularity never miss concurrent writes).
+	exportTime := time.Now().UTC().Truncate(time.Second)
+
 	activitiesDir := filepath.Join(dataDir, "activities")
 	entries, err := os.ReadDir(activitiesDir)
 	if err != nil && !os.IsNotExist(err) {
-		http.Error(w, fmt.Sprintf("Failed to read activities directory: %v", err), http.StatusInternalServerError)
+		http.Error(
+			w,
+			fmt.Sprintf("Failed to read activities directory: %v", err),
+			http.StatusInternalServerError,
+		)
 		return
 	}
 
@@ -1123,6 +1170,15 @@ func handleExportRawDataAPI(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(name, ".") || filepath.Ext(name) != ".json" {
 			continue
 		}
+		if hasSince {
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Before(since) {
+				continue
+			}
+		}
 		activityFiles = append(activityFiles, name)
 	}
 	sort.Strings(activityFiles)
@@ -1131,10 +1187,19 @@ func handleExportRawDataAPI(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	filename := fmt.Sprintf("talus-strava-data-%s.zip", time.Now().Format("2006-01-02"))
+	filename := fmt.Sprintf(
+		"talus-strava-data-%s.zip", exportTime.Format("2006-01-02"),
+	)
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set(
+		"Content-Disposition",
+		fmt.Sprintf("attachment; filename=%q", filename),
+	)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(
+		"X-Talus-Export-Timestamp", exportTime.Format(time.RFC3339),
+	)
+	w.Header().Set("X-Talus-Export-Count", strconv.Itoa(len(activityFiles)))
 
 	zw := zip.NewWriter(w)
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
@@ -1227,6 +1292,26 @@ func handleExportActivityAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.Copy(w, f)
+}
+
+// handleLLMsTxt serves a plain-Markdown API guide for LLM agents at /llms.txt.
+func handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	serveStaticAsset(w, "web/llms.txt", "text/plain; charset=utf-8")
+}
+
+// handleOpenAPISpec serves the OpenAPI 3.0 specification at /openapi.json.
+func handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	serveStaticAsset(
+		w, "web/openapi.json", "application/openapi+json; charset=utf-8",
+	)
 }
 
 type SetupPageData struct {
@@ -1942,6 +2027,8 @@ func StartWebServerWithDirs(dataDir, configDir, metadataDir string, port int, sy
 	mux.HandleFunc("/api/status", handleStatusAPI)
 	mux.HandleFunc("/api/sync", handleTriggerSyncAPI)
 	mux.HandleFunc("/api/export", handleExportRawDataAPI)
+	mux.HandleFunc("/llms.txt", handleLLMsTxt)
+	mux.HandleFunc("/openapi.json", handleOpenAPISpec)
 
 	addr := fmt.Sprintf(":%d", port)
 	srv := &http.Server{

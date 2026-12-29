@@ -1544,3 +1544,303 @@ func TestServer_ExportRawDataAPI(t *testing.T) {
 		t.Errorf("activities page missing single-activity export link (/api/activity/export?id=)")
 	}
 }
+
+func readZipEntries(t *testing.T, zipBytes []byte) map[string][]byte {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("failed to open exported zip: %v", err)
+	}
+	files := make(map[string][]byte, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("failed to open zip entry %s: %v", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("failed to read zip entry %s: %v", f.Name, err)
+		}
+		files[f.Name] = data
+	}
+	return files
+}
+
+func TestHandleExportRawDataAPIIncremental(t *testing.T) {
+	origDaemon := daemon
+	defer func() { daemon = origDaemon }()
+
+	tmpDir, err := os.MkdirTemp("", "talus-export-inc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	if err := SaveMetadata(tmpDir, &Metadata{
+		LastActivityTimestamp: 1700000000,
+		LastSyncTime:          time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC),
+		TotalActivities:       2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveHRZones(tmpDir, &SavedHRZonesConfig{
+		ZonesBySport: map[string][]HRZone{
+			"running": {{Zone: 1, Name: "Z1", Min: 100, Max: 120}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	actsDir := filepath.Join(tmpDir, "activities")
+	if err := os.MkdirAll(actsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldFile := filepath.Join(actsDir, "101.json")
+	newFile := filepath.Join(actsDir, "102.json")
+	if err := os.WriteFile(oldFile, []byte(`{"id":101}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newFile, []byte(`{"id":102}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tOld := time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 1, 20, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(oldFile, tOld, tOld); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newFile, tNew, tNew); err != nil {
+		t.Fatal(err)
+	}
+
+	daemon = newSyncDaemon(tmpDir, time.Hour, time.Hour, true)
+
+	// 1. Invalid since values return 400 Bad Request
+	for _, bad := range []string{"not-a-date", "2026/01/15", "abc123"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodGet, "/api/export?since="+bad, nil,
+		)
+		handleExportRawDataAPI(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf(
+				"expected 400 for since=%q, got %d", bad, w.Code,
+			)
+		}
+	}
+
+	// 2. Full export sets X-Talus-Export-Timestamp and X-Talus-Export-Count
+	wFull := httptest.NewRecorder()
+	handleExportRawDataAPI(
+		wFull, httptest.NewRequest(http.MethodGet, "/api/export", nil),
+	)
+	if wFull.Code != http.StatusOK {
+		t.Fatalf("expected 200 for full export, got %d", wFull.Code)
+	}
+	if got := wFull.Header().Get("X-Talus-Export-Count"); got != "2" {
+		t.Errorf("expected X-Talus-Export-Count=2, got %q", got)
+	}
+	exportTS := wFull.Header().Get("X-Talus-Export-Timestamp")
+	if _, err := time.Parse(time.RFC3339Nano, exportTS); err != nil {
+		t.Errorf("invalid X-Talus-Export-Timestamp %q: %v", exportTS, err)
+	}
+
+	// 3. Incremental export with RFC3339, unix seconds, and YYYY-MM-DD
+	sinceCases := []string{
+		"2026-01-15T12:00:00Z",
+		fmt.Sprintf(
+			"%d", time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC).Unix(),
+		),
+		"2026-01-15",
+	}
+	for _, sc := range sinceCases {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodGet, "/api/export?since="+sc, nil,
+		)
+		handleExportRawDataAPI(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for since=%s, got %d", sc, w.Code)
+		}
+		if got := w.Header().Get("X-Talus-Export-Count"); got != "1" {
+			t.Errorf(
+				"since=%s: expected X-Talus-Export-Count=1, got %q", sc, got,
+			)
+		}
+		files := readZipEntries(t, w.Body.Bytes())
+		if _, ok := files["activities/101.json"]; ok {
+			t.Errorf("since=%s: old activity 101.json should be excluded", sc)
+		}
+		if _, ok := files["activities/102.json"]; !ok {
+			t.Errorf("since=%s: new activity 102.json should be included", sc)
+		}
+		if _, ok := files["metadata.json"]; !ok {
+			t.Errorf("since=%s: metadata.json should still be included", sc)
+		}
+		if _, ok := files["hr-zones.json"]; !ok {
+			t.Errorf("since=%s: hr-zones.json should still be included", sc)
+		}
+	}
+
+	// 4. Future since returns valid ZIP with 0 activities + metadata/hr-zones
+	wEmpty := httptest.NewRecorder()
+	handleExportRawDataAPI(
+		wEmpty,
+		httptest.NewRequest(
+			http.MethodGet, "/api/export?since=2099-01-01T00:00:00Z", nil,
+		),
+	)
+	if wEmpty.Code != http.StatusOK {
+		t.Fatalf("expected 200 for future since, got %d", wEmpty.Code)
+	}
+	if got := wEmpty.Header().Get("X-Talus-Export-Count"); got != "0" {
+		t.Errorf("expected X-Talus-Export-Count=0, got %q", got)
+	}
+	emptyFiles := readZipEntries(t, wEmpty.Body.Bytes())
+	if _, ok := emptyFiles["activities/101.json"]; ok {
+		t.Errorf("expected no activities in future-since export")
+	}
+	if _, ok := emptyFiles["activities/102.json"]; ok {
+		t.Errorf("expected no activities in future-since export")
+	}
+	if _, ok := emptyFiles["metadata.json"]; !ok {
+		t.Errorf("expected metadata.json in empty incremental export")
+	}
+
+	// 5. Round-trip using X-Talus-Export-Timestamp after updating an activity
+	updated := []byte(`{"id":101,"name":"Edited Title"}`)
+	if err := os.WriteFile(oldFile, updated, 0644); err != nil {
+		t.Fatal(err)
+	}
+	wNext := httptest.NewRecorder()
+	handleExportRawDataAPI(
+		wNext,
+		httptest.NewRequest(
+			http.MethodGet, "/api/export?since="+exportTS, nil,
+		),
+	)
+	if wNext.Code != http.StatusOK {
+		t.Fatalf("expected 200 for round-trip export, got %d", wNext.Code)
+	}
+	if got := wNext.Header().Get("X-Talus-Export-Count"); got != "1" {
+		t.Errorf("expected X-Talus-Export-Count=1, got %q", got)
+	}
+	nextFiles := readZipEntries(t, wNext.Body.Bytes())
+	if !bytes.Equal(nextFiles["activities/101.json"], updated) {
+		t.Errorf(
+			"expected updated 101.json in round-trip export, got %q",
+			string(nextFiles["activities/101.json"]),
+		)
+	}
+	if _, ok := nextFiles["activities/102.json"]; ok {
+		t.Errorf("unchanged 102.json should be excluded from round-trip export")
+	}
+}
+
+func TestAPIDiscoveryEndpoints(t *testing.T) {
+	// 1. /llms.txt
+	wPost := httptest.NewRecorder()
+	handleLLMsTxt(
+		wPost, httptest.NewRequest(http.MethodPost, "/llms.txt", nil),
+	)
+	if wPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /llms.txt, got %d", wPost.Code)
+	}
+
+	wLLMs := httptest.NewRecorder()
+	handleLLMsTxt(
+		wLLMs, httptest.NewRequest(http.MethodGet, "/llms.txt", nil),
+	)
+	if wLLMs.Code != http.StatusOK {
+		t.Fatalf("expected 200 for GET /llms.txt, got %d", wLLMs.Code)
+	}
+	if ct := wLLMs.Header().Get("Content-Type"); !strings.HasPrefix(
+		ct, "text/plain",
+	) {
+		t.Errorf("unexpected Content-Type for /llms.txt: %q", ct)
+	}
+	llmsBody := wLLMs.Body.String()
+	for _, want := range []string{
+		"/api/export",
+		"?since=",
+		"X-Talus-Export-Timestamp",
+		"/openapi.json",
+	} {
+		if !strings.Contains(llmsBody, want) {
+			t.Errorf("/llms.txt missing %q", want)
+		}
+	}
+
+	// 2. /openapi.json
+	wSpecPost := httptest.NewRecorder()
+	handleOpenAPISpec(
+		wSpecPost, httptest.NewRequest(http.MethodPost, "/openapi.json", nil),
+	)
+	if wSpecPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf(
+			"expected 405 for POST /openapi.json, got %d", wSpecPost.Code,
+		)
+	}
+
+	wSpec := httptest.NewRecorder()
+	handleOpenAPISpec(
+		wSpec, httptest.NewRequest(http.MethodGet, "/openapi.json", nil),
+	)
+	if wSpec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for GET /openapi.json, got %d", wSpec.Code)
+	}
+	if ct := wSpec.Header().Get("Content-Type"); !strings.HasPrefix(
+		ct, "application/openapi+json",
+	) {
+		t.Errorf("unexpected Content-Type for /openapi.json: %q", ct)
+	}
+	var spec struct {
+		OpenAPI string                 `json:"openapi"`
+		Paths   map[string]interface{} `json:"paths"`
+	}
+	if err := json.Unmarshal(wSpec.Body.Bytes(), &spec); err != nil {
+		t.Fatalf("invalid JSON in /openapi.json: %v", err)
+	}
+	if spec.OpenAPI != "3.0.3" {
+		t.Errorf("expected openapi 3.0.3, got %q", spec.OpenAPI)
+	}
+	for _, path := range []string{"/api/export", "/api/activity/export"} {
+		if _, ok := spec.Paths[path]; !ok {
+			t.Errorf("/openapi.json missing path %q", path)
+		}
+	}
+
+	// 3. HTML pages advertise /openapi.json via <link rel="describedby">
+	origDaemon := daemon
+	defer func() { daemon = origDaemon }()
+	tmpDir, err := os.MkdirTemp("", "talus-discovery-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := SaveConfig(tmpDir, &Config{
+		ClientID: "123", ClientSecret: "sec", RefreshToken: "ref",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	daemon = newSyncDaemon(tmpDir, time.Hour, time.Hour, true)
+
+	pages := []http.HandlerFunc{
+		handleVolumePage,
+		handleActivitiesPage,
+		handleProgressPage,
+		handleHRZonesPage,
+		handleRoutesPage,
+	}
+	for i, h := range pages {
+		wp := httptest.NewRecorder()
+		h(wp, httptest.NewRequest(http.MethodGet, "/", nil))
+		body := wp.Body.String()
+		if !strings.Contains(body, `rel="describedby"`) ||
+			!strings.Contains(body, `href="/openapi.json"`) {
+			t.Errorf("page handler %d missing OpenAPI discovery link", i)
+		}
+	}
+}
