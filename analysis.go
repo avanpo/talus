@@ -126,6 +126,7 @@ type ActivityDetail struct {
 	Calories             float64               `json:"calories"`
 	AverageTemp          float64               `json:"average_temp"`
 	DeviceName           string                `json:"device_name"`
+	Trainer              bool                  `json:"trainer,omitempty"`
 	WorkoutType          *int                  `json:"workout_type,omitempty"`
 	GearID               string                `json:"gear_id"`
 	Gear                 *GearInfo             `json:"gear"`
@@ -301,9 +302,11 @@ func (eff *SegmentEffortStats) LocalStartTime() time.Time {
 	return eff.StartDate
 }
 
-// IsRunActivity returns true if the activity is a Run or TrailRun.
+// IsRunActivity returns true if the activity is a Run, TrailRun, or VirtualRun.
 func IsRunActivity(act *ActivityDetail) bool {
-	return act.Type == "Run" || act.SportType == "Run" || act.SportType == "TrailRun"
+	return act.Type == "Run" || act.SportType == "Run" ||
+		act.SportType == "TrailRun" ||
+		act.Type == "VirtualRun" || act.SportType == "VirtualRun"
 }
 
 // IsTrailRun returns true if the activity is classified as a trail run.
@@ -386,6 +389,63 @@ func IsIntervalWorkout(act *ActivityDetail) bool {
 	return false
 }
 
+// isSteadyForDecoupling reports whether an activity is a sustained, steady-state
+// effort suitable for aerobic decoupling (1st-half vs 2nd-half cardiac drift).
+func isSteadyForDecoupling(act *ActivityDetail, hr, t []float64) bool {
+	if act == nil {
+		return false
+	}
+	// Cardiac drift requires sustained aerobic duration (>= 40 min moving).
+	if act.MovingTime < 2400 {
+		return false
+	}
+	// Exclude races (workout_type 1), workouts (workout_type 3), and intervals.
+	if act.WorkoutType != nil && (*act.WorkoutType == 1 || *act.WorkoutType == 3) {
+		return false
+	}
+	if IsIntervalWorkout(act) {
+		return false
+	}
+	// Exclude threshold, tempo, time-trial, and progression workouts by title.
+	nameLower := strings.ToLower(act.Name)
+	for _, kw := range []string{"threshold", "tempo", "time trial", "progression"} {
+		if strings.Contains(nameLower, kw) {
+			return false
+		}
+	}
+	// Exclude stop-and-go / social runs (> 12% stopped/paused time).
+	if act.ElapsedTime > 0 {
+		movingRatio := float64(act.MovingTime) / float64(act.ElapsedTime)
+		if movingRatio < 0.88 {
+			return false
+		}
+	}
+	// Check HR steadiness after 5-minute warmup ramp when stream has enough points.
+	if len(hr) >= 20 && len(hr) == len(t) {
+		t0 := t[0]
+		var steadyHR []float64
+		for i := range hr {
+			if t[i]-t0 >= 300 && hr[i] >= 60 && hr[i] <= 230 {
+				steadyHR = append(steadyHR, hr[i])
+			}
+		}
+		if len(steadyHR) >= 10 {
+			mean := averageFloat(steadyHR)
+			if mean > 0 {
+				var sumSq float64
+				for _, v := range steadyHR {
+					d := v - mean
+					sumSq += d * d
+				}
+				cv := math.Sqrt(sumSq/float64(len(steadyHR))) / mean
+				if cv > 0.08 {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
 // IsSteadyRoadRun returns true for non-trail runs >= 5 km that are not
 // interval workouts.
 func IsSteadyRoadRun(act *ActivityDetail) bool {
@@ -637,7 +697,7 @@ func calculateRunStats(act *ActivityDetail) *RunStats {
 					}
 				}
 
-				if midIdx > 0 && midIdx < len(d)-1 {
+				if midIdx > 0 && midIdx < len(d)-1 && isSteadyForDecoupling(act, hr, t) {
 					// First half stats
 					d1 := d[midIdx] - d[0]
 					t1 := t[midIdx] - t[0]

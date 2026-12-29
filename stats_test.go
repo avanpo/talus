@@ -340,3 +340,70 @@ func TestGapFillingAndSubcategories(t *testing.T) {
 		t.Errorf("expected at least 5 individual categories under all, got %d", len(allCats))
 	}
 }
+
+func TestTreadmillRunClassificationAndFolding(t *testing.T) {
+	road := &ActivityDetail{
+		ID: 401, Name: "Morning Road Run", Type: "Run", SportType: "Run",
+		StartDate: time.Date(2026, 2, 1, 7, 0, 0, 0, time.UTC),
+		Distance:  10000, MovingTime: 3000,
+	}
+	trainerRun := &ActivityDetail{
+		ID: 402, Name: "Easy 5k", Type: "Run", SportType: "Run", Trainer: true,
+		StartDate: time.Date(2026, 2, 2, 7, 0, 0, 0, time.UTC),
+		Distance:  5000, MovingTime: 1500,
+	}
+	virtualRun := &ActivityDetail{
+		ID: 403, Name: "Zwift Session", Type: "VirtualRun", SportType: "VirtualRun",
+		StartDate: time.Date(2026, 2, 3, 7, 0, 0, 0, time.UTC),
+		Distance:  6000, MovingTime: 1800,
+	}
+	trail := &ActivityDetail{
+		ID: 404, Name: "Trail Loop", Type: "Run", SportType: "TrailRun",
+		StartDate: time.Date(2026, 2, 4, 7, 0, 0, 0, time.UTC),
+		Distance:  12000, MovingTime: 4000, TotalElevationGain: 500,
+	}
+
+	if !IsRunActivity(virtualRun) {
+		t.Fatalf("expected VirtualRun to satisfy IsRunActivity")
+	}
+	if !IsTreadmillRun(trainerRun) || !IsTreadmillRun(virtualRun) {
+		t.Fatalf("expected trainer=true and VirtualRun to satisfy IsTreadmillRun")
+	}
+	if !MatchesSportFilter(trainerRun, "treadmill") || !MatchesSportFilter(virtualRun, "treadmill") {
+		t.Fatalf("expected treadmill filter to match trainer and VirtualRun activities")
+	}
+	if MatchesSportFilter(road, "treadmill") {
+		t.Fatalf("expected outdoor road run not to match treadmill filter")
+	}
+
+	acts := []*ActivityDetail{road, trainerRun, virtualRun, trail}
+
+	// Under "run" (All Running), treadmill runs fold into Road (no Treadmill category).
+	_, runTot, runCats := CalculatePeriodicStatsFromActivities(acts, StatsOptions{
+		Period:    "month",
+		Year:      2026,
+		SportType: "run",
+	})
+	if runTot.Count != 4 {
+		t.Errorf("expected 4 total runs, got %d", runTot.Count)
+	}
+	if len(runCats) != 2 || runCats[0] != "Road" || runCats[1] != "Trail" {
+		t.Errorf("expected categories [Road Trail], got %v", runCats)
+	}
+	if runTot.Breakdowns["Treadmill"] != nil {
+		t.Errorf("expected no separate Treadmill breakdown under All Running")
+	}
+	if runTot.Breakdowns["Road"] == nil || runTot.Breakdowns["Road"].Count != 3 {
+		t.Errorf("expected 3 runs folded into Road (1 road + 2 treadmill), got %+v", runTot.Breakdowns["Road"])
+	}
+
+	// Under "treadmill", both trainer=true and VirtualRun are returned.
+	_, tmTot, _ := CalculatePeriodicStatsFromActivities(acts, StatsOptions{
+		Period:    "month",
+		Year:      2026,
+		SportType: "treadmill",
+	})
+	if tmTot.Count != 2 {
+		t.Errorf("expected 2 treadmill runs, got %d", tmTot.Count)
+	}
+}

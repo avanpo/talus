@@ -69,13 +69,14 @@ func TestCalculateRunStats(t *testing.T) {
 		Name:             "Morning Run",
 		Type:             "Run",
 		StartDate:        time.Now(),
-		Distance:         5000, // 5km
-		MovingTime:       1200, // 20min -> 15 km/h -> 250 m/min
+		Distance:         11250, // 11.25km
+		MovingTime:       2700,  // 45min -> 15 km/h -> 250 m/min
+		ElapsedTime:      2700,
 		AverageHeartrate: 150,
 		Streams: map[string]StreamInfo{
 			"heartrate": {Data: []interface{}{140.0, 150.0, 160.0}},
-			"time":      {Data: []interface{}{0.0, 600.0, 1200.0}},
-			"distance":  {Data: []interface{}{0.0, 2500.0, 5000.0}},
+			"time":      {Data: []interface{}{0.0, 1350.0, 2700.0}},
+			"distance":  {Data: []interface{}{0.0, 5625.0, 11250.0}},
 		},
 	}
 
@@ -303,6 +304,86 @@ func TestComputeYoYEF(t *testing.T) {
 	}
 	if yoy[2026][0].EF <= yoy[2025][0].EF {
 		t.Errorf("expected 2026 EF > 2025 EF, got %f vs %f", yoy[2026][0].EF, yoy[2025][0].EF)
+	}
+}
+
+func TestDecouplingSteadyStateFilter(t *testing.T) {
+	makeSteadyStreams := func(secs int, hrFn func(int) float64) map[string]StreamInfo {
+		n := secs/10 + 1
+		hr := make([]interface{}, n)
+		ts := make([]interface{}, n)
+		ds := make([]interface{}, n)
+		for i := 0; i < n; i++ {
+			sec := i * 10
+			ts[i] = float64(sec)
+			ds[i] = float64(sec) * 3.0
+			hr[i] = hrFn(sec)
+		}
+		return map[string]StreamInfo{
+			"heartrate": {Data: hr},
+			"time":      {Data: ts},
+			"distance":  {Data: ds},
+		}
+	}
+
+	// 1. Steady 50-min easy run -> HasDecoupling = true
+	steady := &ActivityDetail{
+		ID: 1, Name: "Easy Aerobic Run", Type: "Run", SportType: "Run",
+		Distance: 9000, MovingTime: 3000, ElapsedTime: 3060, AverageHeartrate: 145,
+		Streams: makeSteadyStreams(3000, func(s int) float64 {
+			if s < 1500 {
+				return 142
+			}
+			return 148
+		}),
+	}
+	if !calculateRunStats(steady).HasDecoupling {
+		t.Errorf("expected steady 50-min run to have decoupling")
+	}
+
+	// 2. Short 25-min run -> HasDecoupling = false
+	shortRun := &ActivityDetail{
+		ID: 2, Name: "Short Shakeout", Type: "Run", SportType: "Run",
+		Distance: 4500, MovingTime: 1500, ElapsedTime: 1500, AverageHeartrate: 145,
+		Streams: makeSteadyStreams(1500, func(int) float64 { return 145 }),
+	}
+	if calculateRunStats(shortRun).HasDecoupling {
+		t.Errorf("expected short 25-min run to be excluded from decoupling")
+	}
+
+	// 3. Stop-and-go social run (moving/elapsed = 0.75) -> HasDecoupling = false
+	social := &ActivityDetail{
+		ID: 3, Name: "Saturday Group Run", Type: "Run", SportType: "Run",
+		Distance: 9000, MovingTime: 3000, ElapsedTime: 4000, AverageHeartrate: 145,
+		Streams: makeSteadyStreams(3000, func(int) float64 { return 145 }),
+	}
+	if calculateRunStats(social).HasDecoupling {
+		t.Errorf("expected stop-and-go social run to be excluded from decoupling")
+	}
+
+	// 4. Threshold/tempo session -> HasDecoupling = false
+	tempo := &ActivityDetail{
+		ID: 4, Name: "Threshold Cruise", Type: "Run", SportType: "Run",
+		Distance: 10000, MovingTime: 2700, ElapsedTime: 2700, AverageHeartrate: 165,
+		Streams: makeSteadyStreams(2700, func(int) float64 { return 165 }),
+	}
+	if calculateRunStats(tempo).HasDecoupling {
+		t.Errorf("expected threshold run to be excluded from decoupling")
+	}
+
+	// 5. Untagged interval workout with high HR variability -> HasDecoupling = false
+	variableHR := &ActivityDetail{
+		ID: 5, Name: "Tuesday Run", Type: "Run", SportType: "Run",
+		Distance: 9000, MovingTime: 3000, ElapsedTime: 3000, AverageHeartrate: 155,
+		Streams: makeSteadyStreams(3000, func(s int) float64 {
+			if (s/180)%2 == 0 {
+				return 178
+			}
+			return 132
+		}),
+	}
+	if calculateRunStats(variableHR).HasDecoupling {
+		t.Errorf("expected high-HR-variability run to be excluded from decoupling")
 	}
 }
 

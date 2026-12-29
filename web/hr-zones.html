@@ -797,7 +797,7 @@
             <div class="card-header">
                 <div>
                     <h3 class="card-title">Monthly Zone Polarization Trend</h3>
-                    <div class="card-desc">Percentage of monthly heart rate time spent in each zone (Z1&ndash;Z5). Updates live when you edit or switch zone models.</div>
+                    <div class="card-desc">Monthly heart rate volume (hours) stacked by zone (Z1&ndash;Z5). Hover any month to see zone percentages and totals; updates live when you edit or switch zone models.</div>
                 </div>
             </div>
             <div id="monthlyZoneWrapper" class="chart-container">
@@ -1214,7 +1214,10 @@
                 return;
             }
 
-            const zoneSeries = [[], [], [], [], []];
+            const zoneHoursSeries = [[], [], [], [], []];
+            const zonePctSeries = [[], [], [], [], []];
+            const zoneSecsSeries = [[], [], [], [], []];
+            const monthTotalSecs = [];
             const monthLabels = [];
             for (const m of months) {
                 const hist = monthlyBPMHistograms[m] || {};
@@ -1231,8 +1234,11 @@
                 const [yr, mo] = m.split('-');
                 const d = new Date(parseInt(yr, 10), parseInt(mo, 10) - 1, 1);
                 monthLabels.push(d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }));
+                monthTotalSecs.push(total);
                 for (let z = 0; z < 5; z++) {
-                    zoneSeries[z].push(Math.round((secsByZone[z] / total) * 1000) / 10);
+                    zoneHoursSeries[z].push(Math.round((secsByZone[z] / 3600) * 100) / 100);
+                    zonePctSeries[z].push(Math.round((secsByZone[z] / total) * 1000) / 10);
+                    zoneSecsSeries[z].push(secsByZone[z]);
                 }
             }
 
@@ -1247,7 +1253,9 @@
 
             const datasets = activeZones.map((z, idx) => ({
                 label: z.name,
-                data: zoneSeries[idx],
+                data: zoneHoursSeries[idx],
+                _pcts: zonePctSeries[idx],
+                _secs: zoneSecsSeries[idx],
                 backgroundColor: ZONE_COLORS[idx] + 'd9',
                 borderColor: ZONE_COLORS[idx],
                 borderWidth: 0.5,
@@ -1267,8 +1275,23 @@
                     plugins: {
                         legend: { position: 'bottom', labels: { color: '#334155', font: { weight: 600, size: 11 } } },
                         tooltip: {
+                            backgroundColor: '#0f172a',
+                            titleColor: '#f8fafc',
+                            bodyColor: '#e2e8f0',
+                            padding: 10,
+                            cornerRadius: 8,
                             callbacks: {
-                                label: ctx => ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}%`
+                                label: ctx => {
+                                    const i = ctx.dataIndex;
+                                    const pct = ctx.dataset._pcts[i] || 0;
+                                    const secs = ctx.dataset._secs[i] || 0;
+                                    return ` ${ctx.dataset.label}: ${pct.toFixed(1)}% (${formatDuration(secs)})`;
+                                },
+                                afterBody: items => {
+                                    if (!items || !items.length) return [];
+                                    const total = monthTotalSecs[items[0].dataIndex] || 0;
+                                    return [`Total: ${formatDuration(total)} (${(total / 3600).toFixed(1)}h)`];
+                                }
                             }
                         }
                     },
@@ -1276,10 +1299,11 @@
                         x: { stacked: true, grid: { display: false }, ticks: { color: '#64748b' } },
                         y: {
                             stacked: true,
-                            min: 0,
-                            max: 100,
-                            ticks: { color: '#64748b', callback: v => `${v}%` },
-                            title: { display: true, text: '% of Monthly HR Time', color: '#475569', font: { weight: 600 } }
+                            beginAtZero: true,
+                            border: { display: false },
+                            grid: { color: '#f1f5f9' },
+                            ticks: { color: '#64748b', callback: v => `${v}h` },
+                            title: { display: true, text: 'Monthly HR Time (Hours)', color: '#475569', font: { weight: 600 } }
                         }
                     }
                 }

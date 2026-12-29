@@ -78,7 +78,7 @@ func (s *PeriodStats) add(act *ActivityDetail) {
 
 // IsTreadmillRun returns true if the run is indoor / treadmill / virtual.
 func IsTreadmillRun(act *ActivityDetail) bool {
-	if act.SportType == "VirtualRun" || act.Type == "VirtualRun" {
+	if act.Trainer || act.SportType == "VirtualRun" || act.Type == "VirtualRun" {
 		return true
 	}
 	name := strings.ToLower(act.Name)
@@ -275,8 +275,6 @@ func CalculatePeriodicStatsFromActivities(activities []*ActivityDetail, opts Sta
 				match = true
 				if isTrail {
 					category = "Trail"
-				} else if isTreadmill {
-					category = "Treadmill"
 				} else {
 					category = "Road"
 				}
@@ -573,7 +571,7 @@ func CalculatePeriodicStatsFromActivities(activities []*ActivityDetail, opts Sta
 	var categories []string
 	switch opts.SportType {
 	case "run":
-		categories = []string{"Road", "Trail", "Treadmill"}
+		categories = []string{"Road", "Trail"}
 	case "ride", "bike", "cycling":
 		categories = []string{"Road", "Gravel", "MTB", "Virtual", "E-Bike"}
 	case "all":

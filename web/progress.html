@@ -951,12 +951,13 @@
                 <div class="chart-header">
                     <div>
                         <h3 class="chart-title">Aerobic Decoupling Drift Rate (Target &lt; 5%)</h3>
-                        <div class="chart-desc">Cardiac drift comparing efficiency between 1st half and 2nd half of steady efforts.</div>
+                        <div class="chart-desc">Cardiac drift (1st vs 2nd half) on steady runs (&ge;40 min, &lt;12% stopped time, steady HR, excluding workouts &amp; races).</div>
                     </div>
                 </div>
-                <div class="chart-container">
+                <div class="chart-container" id="decouplingChartWrap">
                     <canvas id="decouplingChart"></canvas>
                 </div>
+                <div class="empty-chart-msg" id="decouplingEmpty">No qualifying steady runs (&ge;40 min with steady HR) found for the selected filter.</div>
             </div>
 
             <div class="chart-card">
@@ -2028,13 +2029,19 @@
             const ctx = document.getElementById('decouplingChart').getContext('2d');
             const runs = progressData.runs;
             const decoupledRuns = runs.filter(r => r.has_decoupling);
+            const wrap = document.getElementById('decouplingChartWrap');
+            const empty = document.getElementById('decouplingEmpty');
             if (decoupledRuns.length === 0) {
+                wrap.style.display = 'none';
+                empty.style.display = 'block';
                 if (decouplingChartInstance) {
                     decouplingChartInstance.destroy();
                     decouplingChartInstance = null;
                 }
                 return;
             }
+            wrap.style.display = 'block';
+            empty.style.display = 'none';
 
             const pts = decoupledRuns
                 .map(r => ({ x: parseDateTs(r.date), y: r.decoupling_pct, item: r }))
