@@ -693,7 +693,6 @@
     <header>
         <div class="header-inner">
             <a href="/" class="brand">
-                <span class="brand-icon">⛰️</span>
                 <span>talus</span>
             </a>
             <nav>
@@ -810,7 +809,7 @@
     </main>
 
     <footer>
-        talus &mdash; Local Strava Telemetry &amp; Backup
+        talus
     </footer>
 
     <script>
@@ -1409,13 +1408,13 @@
                 return;
             }
 
-            // Collect sorted valid BPM entries across the full recorded range
+            // Collect sorted valid BPM entries up to 200 bpm (anything > 200 is sensor noise)
             const entries = [];
             let peakBPM = 0;
             let peakSecs = 0;
             for (const [bpmStr, secs] of Object.entries(bpmHistogram)) {
                 const bpm = parseInt(bpmStr, 10);
-                if (!isNaN(bpm) && bpm >= 30 && bpm <= 230 && secs > 0) {
+                if (!isNaN(bpm) && bpm >= 30 && bpm <= 200 && secs > 0) {
                     entries.push({ bpm, secs });
                     if (secs > peakSecs) {
                         peakSecs = secs;

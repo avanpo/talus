@@ -385,6 +385,23 @@ func TestDecouplingSteadyStateFilter(t *testing.T) {
 	if calculateRunStats(variableHR).HasDecoupling {
 		t.Errorf("expected high-HR-variability run to be excluded from decoupling")
 	}
+
+	// 6. 5K race (workout_type=1, ~20 min) with steady effort -> HasDecoupling = true
+	wt1 := 1
+	race5k := &ActivityDetail{
+		ID: 6, Name: "Spring 5K Race", Type: "Run", SportType: "Run",
+		WorkoutType: &wt1,
+		Distance:    5000, MovingTime: 1200, ElapsedTime: 1205, AverageHeartrate: 176,
+		Streams: makeSteadyStreams(1200, func(s int) float64 {
+			if s < 600 {
+				return 172
+			}
+			return 180
+		}),
+	}
+	if !calculateRunStats(race5k).HasDecoupling {
+		t.Errorf("expected 5K race with steady effort to be included in decoupling")
+	}
 }
 
 func TestComputeTrainingLoadSeries(t *testing.T) {

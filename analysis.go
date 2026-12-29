@@ -395,22 +395,30 @@ func isSteadyForDecoupling(act *ActivityDetail, hr, t []float64) bool {
 	if act == nil {
 		return false
 	}
-	// Cardiac drift requires sustained aerobic duration (>= 40 min moving).
-	if act.MovingTime < 2400 {
+	isRace := act.WorkoutType != nil && *act.WorkoutType == 1
+	// Cardiac drift requires sustained effort (>= 40 min for regular runs,
+	// >= 15 min for races such as 5K/10K).
+	minTime := 2400
+	if isRace {
+		minTime = 900
+	}
+	if act.MovingTime < minTime {
 		return false
 	}
-	// Exclude races (workout_type 1), workouts (workout_type 3), and intervals.
-	if act.WorkoutType != nil && (*act.WorkoutType == 1 || *act.WorkoutType == 3) {
+	// Exclude interval/speed workouts (workout_type 3) and interval sessions.
+	if act.WorkoutType != nil && *act.WorkoutType == 3 {
 		return false
 	}
-	if IsIntervalWorkout(act) {
+	if !isRace && IsIntervalWorkout(act) {
 		return false
 	}
 	// Exclude threshold, tempo, time-trial, and progression workouts by title.
-	nameLower := strings.ToLower(act.Name)
-	for _, kw := range []string{"threshold", "tempo", "time trial", "progression"} {
-		if strings.Contains(nameLower, kw) {
-			return false
+	if !isRace {
+		nameLower := strings.ToLower(act.Name)
+		for _, kw := range []string{"threshold", "tempo", "time trial", "progression"} {
+			if strings.Contains(nameLower, kw) {
+				return false
+			}
 		}
 	}
 	// Exclude stop-and-go / social runs (> 12% stopped/paused time).

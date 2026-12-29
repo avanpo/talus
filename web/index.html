@@ -367,7 +367,6 @@
     <header>
         <div class="header-inner">
             <a href="/" class="brand">
-                <span class="brand-icon">⛰️</span>
                 <span>talus</span>
             </a>
             <nav>
@@ -402,8 +401,8 @@
                 <div id="talusSelectors"></div>
 
                 <div class="btn-group" id="periodGroup">
-                    <button class="btn-toggle" data-period="week" onclick="setPeriod('week')">Weekly</button>
-                    <button class="btn-toggle active" data-period="month" onclick="setPeriod('month')">Monthly</button>
+                    <button class="btn-toggle active" data-period="week" onclick="setPeriod('week')">Weekly</button>
+                    <button class="btn-toggle" data-period="month" onclick="setPeriod('month')">Monthly</button>
                     <button class="btn-toggle" data-period="year" onclick="setPeriod('year')">Yearly</button>
                 </div>
             </div>
@@ -441,9 +440,10 @@
 
         <div class="chart-card" id="yoyCard">
             <div class="chart-header">
-                <h3 class="chart-title" id="yoyChartTitle">Year-over-Year Cumulative Distance</h3>
+                <h3 class="chart-title" id="yoyChartTitle">Year-over-Year Cumulative Time (hrs)</h3>
                 <div class="btn-group">
-                    <button class="btn-toggle active" id="yoyDistBtn" onclick="setYoYMetric('distance')">Distance</button>
+                    <button class="btn-toggle active" id="yoyTimeBtn" onclick="setYoYMetric('time')">Time</button>
+                    <button class="btn-toggle" id="yoyDistBtn" onclick="setYoYMetric('distance')">Distance</button>
                     <button class="btn-toggle" id="yoyElevBtn" onclick="setYoYMetric('elevation')">Elevation</button>
                 </div>
             </div>
@@ -472,16 +472,16 @@
     </main>
 
     <footer>
-        talus • Local endurance telemetry and training analytics
+        talus
     </footer>
 
     <script>
-        let currentPeriod = 'month';
+        let currentPeriod = 'week';
         let distChartInstance = null;
         let elevChartInstance = null;
         let timeChartInstance = null;
         let yoyVolumeChartInstance = null;
-        let yoyMetric = 'distance';
+        let yoyMetric = 'time';
         let yoyData = null;
 
         // Outrun / Vaporwave palette (ordered by volume/rank in each graph: 1st gets #0, 2nd gets #1, etc.)
@@ -801,6 +801,7 @@
 
         function setYoYMetric(metric) {
             yoyMetric = metric;
+            document.getElementById('yoyTimeBtn').classList.toggle('active', metric === 'time');
             document.getElementById('yoyDistBtn').classList.toggle('active', metric === 'distance');
             document.getElementById('yoyElevBtn').classList.toggle('active', metric === 'elevation');
             renderYoYVolumeChart();
@@ -827,11 +828,13 @@
 
             const distUnit = yoyData.unit || 'km';
             const elevUnit = distUnit === 'mi' ? 'ft' : 'm';
+            const isTime = yoyMetric === 'time';
             const isDist = yoyMetric === 'distance';
-            const unitLabel = isDist ? distUnit : elevUnit;
-            document.getElementById('yoyChartTitle').textContent = isDist
-                ? `Year-over-Year Cumulative Distance (${distUnit})`
-                : `Year-over-Year Cumulative Elevation (${elevUnit})`;
+            const unitLabel = isTime ? 'hrs' : (isDist ? distUnit : elevUnit);
+            const yAxisLabel = isTime
+                ? 'Cumulative Time (hrs)'
+                : (isDist ? `Cumulative Distance (${distUnit})` : `Cumulative Elevation (${elevUnit})`);
+            document.getElementById('yoyChartTitle').textContent = `Year-over-Year ${yAxisLabel}`;
 
             const palette = ['#94a3b8', '#64748b', '#0ea5e9', '#16a34a', '#d97706', '#2563eb'];
             const selectedYear = TalusSelectors.getYearInt();
@@ -844,7 +847,10 @@
                 const color = isSelected ? '#2563eb' : palette[Math.min(palette.length - 1, palette.length - years.length + idx)];
                 return {
                     label: String(yr),
-                    data: pts.map(p => ({ x: p.day, y: isDist ? p.distance : p.elevation })),
+                    data: pts.map(p => ({
+                        x: p.day,
+                        y: isTime ? (p.time_hours || 0) : (isDist ? p.distance : p.elevation)
+                    })),
                     borderColor: color,
                     backgroundColor: 'transparent',
                     borderWidth: (isSelected || (isLatest && (!selectedYear || selectedYear === 0))) ? 2.8 : 1.7,
@@ -903,7 +909,7 @@
                             beginAtZero: true,
                             ticks: { color: '#64748b' },
                             grid: { color: '#f1f5f9' },
-                            title: { display: true, text: isDist ? `Cumulative Distance (${distUnit})` : `Cumulative Elevation (${elevUnit})`, color: '#475569', font: { weight: 600 } }
+                            title: { display: true, text: yAxisLabel, color: '#475569', font: { weight: 600 } }
                         }
                     }
                 }

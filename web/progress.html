@@ -689,7 +689,6 @@
     <header>
         <div class="header-inner">
             <a href="/" class="brand">
-                <span class="brand-icon">⛰️</span>
                 <span>talus</span>
             </a>
             <nav>
@@ -859,13 +858,13 @@
                     </div>
                     <div class="chart-header-controls">
                         <select id="efFilterSelect" class="select-input" onchange="renderMacroEFChart()" aria-label="EF surface and effort filter" style="min-width: 145px; padding: 0.36rem 0.7rem; font-size: 0.84rem;">
-                            <option value="steady_road" selected>Steady Road</option>
+                            <option value="all" selected>All Runs</option>
+                            <option value="steady_road">Steady Road</option>
                             <option value="road">Road Only</option>
                             <option value="trail">Trail Only</option>
-                            <option value="all">All Runs</option>
                         </select>
                         <label class="inline-check" title="Show 42-day Fitness (CTL) as a soft area backdrop on a secondary axis">
-                            <input type="checkbox" id="efCTLBackdropToggle" onchange="renderMacroEFChart()">
+                            <input type="checkbox" id="efCTLBackdropToggle" checked onchange="renderMacroEFChart()">
                             <span>42d CTL Backdrop</span>
                         </label>
                     </div>
@@ -951,7 +950,7 @@
                 <div class="chart-header">
                     <div>
                         <h3 class="chart-title">Aerobic Decoupling Drift Rate (Target &lt; 5%)</h3>
-                        <div class="chart-desc">Cardiac drift (1st vs 2nd half) on steady runs (&ge;40 min, &lt;12% stopped time, steady HR, excluding workouts &amp; races).</div>
+                        <div class="chart-desc">Cardiac drift (1st vs 2nd half) on steady runs &amp; races (&ge;40 min or races &ge;15 min, &lt;12% stopped time, steady HR, excluding interval/threshold workouts).</div>
                     </div>
                 </div>
                 <div class="chart-container" id="decouplingChartWrap">
@@ -1097,7 +1096,7 @@
     </main>
 
     <footer>
-        talus • Local endurance telemetry and training analytics
+        talus
     </footer>
 
     <script>
@@ -1501,24 +1500,73 @@
             return { min: minTs, max: maxTs, spanDays: Math.max(1, (maxTs - minTs) / DAY_MS) };
         }
 
+        function buildCalendarTicks(minTs, maxTs, spanDays) {
+            if (isNaN(minTs) || isNaN(maxTs) || maxTs <= minTs) return [];
+            const ticks = [];
+            const start = new Date(minTs);
+
+            if (spanDays <= 100) {
+                const stepDays = spanDays <= 35 ? 7 : 14;
+                const cur = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+                while (cur.getTime() < minTs) cur.setDate(cur.getDate() + 1);
+                while (cur.getTime() <= maxTs) {
+                    ticks.push({ value: cur.getTime() });
+                    cur.setDate(cur.getDate() + stepDays);
+                }
+                return ticks;
+            }
+
+            const approxMonths = Math.max(1, spanDays / 30.44);
+            let monthStep = 1;
+            if (approxMonths > 72) monthStep = 12;
+            else if (approxMonths > 36) monthStep = 6;
+            else if (approxMonths > 18) monthStep = 3;
+            else if (approxMonths > 12.5) monthStep = 2;
+
+            let m = start.getMonth();
+            if (monthStep > 1) {
+                m = Math.floor(m / monthStep) * monthStep;
+            }
+            let cur = new Date(start.getFullYear(), m, 1);
+            if (cur.getTime() < minTs) {
+                cur = new Date(cur.getFullYear(), cur.getMonth() + monthStep, 1);
+            }
+            while (cur.getTime() <= maxTs) {
+                ticks.push({ value: cur.getTime() });
+                cur = new Date(cur.getFullYear(), cur.getMonth() + monthStep, 1);
+            }
+            return ticks;
+        }
+
         function buildTimeXAxisConfig(timestamps) {
             const bounds = getTimeAxisBounds(timestamps);
             return {
                 type: 'linear',
                 min: bounds.min,
                 max: bounds.max,
+                afterBuildTicks: function(axis) {
+                    const cal = buildCalendarTicks(axis.min, axis.max, bounds.spanDays);
+                    if (cal.length > 0) {
+                        axis.ticks = cal;
+                    }
+                },
                 ticks: {
                     color: '#64748b',
+                    autoSkip: true,
                     maxTicksLimit: 12,
+                    maxRotation: 0,
                     callback: function(val) {
                         const d = new Date(val);
-                        if (bounds.spanDays <= 120) {
+                        if (bounds.spanDays <= 100) {
                             return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
                         }
                         if (currentYear !== '0') {
                             return d.toLocaleDateString('en-US', { month: 'short' });
                         }
-                        return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+                        if (d.getMonth() === 0 || bounds.spanDays <= 540) {
+                            return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+                        }
+                        return d.toLocaleDateString('en-US', { month: 'short' });
                     }
                 },
                 grid: { display: false }

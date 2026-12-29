@@ -123,6 +123,10 @@ func TestStore_HolisticInsights(t *testing.T) {
 	if len(yoy.Years) != 2 || len(yoy.Series[2025]) == 0 || len(yoy.Series[2026]) == 0 {
 		t.Errorf("expected YoY volume for 2025 and 2026, got %+v", yoy.Years)
 	}
+	last2025 := yoy.Series[2025][len(yoy.Series[2025])-1]
+	if last2025.TimeHours <= 0 {
+		t.Errorf("expected cumulative TimeHours > 0 for 2025, got %+v", last2025)
+	}
 
 	// 4. Monthly HR Histograms
 	_, _, _, monthly := s.GetHRZoneData("running", 0)

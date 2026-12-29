@@ -730,11 +730,12 @@ type ShoeStatJSON struct {
 	LastUsedFmt   string  `json:"last_used_fmt"`
 }
 
-// YoYVolumePoint represents cumulative distance and elevation on a day-of-year axis.
+// YoYVolumePoint represents cumulative distance, elevation, and time on a day-of-year axis.
 type YoYVolumePoint struct {
 	DayOfYear int     `json:"day"`
 	Distance  float64 `json:"distance"`
 	Elevation float64 `json:"elevation"`
+	TimeHours float64 `json:"time_hours"`
 }
 
 // YoYVolumeResponse holds per-year cumulative volume series.
@@ -1136,8 +1137,9 @@ func (s *ActivityStore) GetYoYVolume(sport string, unit string) YoYVolumeRespons
 
 	// Accumulate daily totals per year
 	type dayTotals struct {
-		dist float64
-		elev float64
+		dist  float64
+		elev  float64
+		timeS int
 	}
 	byYearDay := make(map[int]map[int]dayTotals)
 	maxDayByYear := make(map[int]int)
@@ -1161,6 +1163,7 @@ func (s *ActivityStore) GetYoYVolume(sport string, unit string) YoYVolumeRespons
 		cur := byYearDay[yr][doy]
 		cur.dist += act.Distance
 		cur.elev += act.TotalElevationGain
+		cur.timeS += act.MovingTime
 		byYearDay[yr][doy] = cur
 		if doy > maxDayByYear[yr] {
 			maxDayByYear[yr] = doy
@@ -1187,17 +1190,20 @@ func (s *ActivityStore) GetYoYVolume(sport string, unit string) YoYVolumeRespons
 		}
 
 		var cumDist, cumElev float64
+		var cumTimeS int
 		var pts []YoYVolumePoint
 		for d := 1; d <= endDOY; d++ {
 			if dt, ok := byYearDay[yr][d]; ok {
 				cumDist += dt.dist
 				cumElev += dt.elev
+				cumTimeS += dt.timeS
 			}
 			if d == 1 || d%7 == 0 || d == endDOY {
 				pts = append(pts, YoYVolumePoint{
 					DayOfYear: d,
 					Distance:  math.Round(cumDist*distMult*10) / 10,
 					Elevation: math.Round(cumElev * elevMult),
+					TimeHours: math.Round((float64(cumTimeS)/3600.0)*10) / 10,
 				})
 			}
 		}
