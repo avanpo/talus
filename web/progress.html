@@ -740,7 +740,7 @@
 
         <nav class="jump-nav" aria-label="Jump to section">
             <a href="#sec-load" class="jump-pill">Load &amp; YoY</a>
-            <a href="#sec-ef" class="jump-pill">Efficiency &amp; Heat</a>
+            <a href="#sec-ef" class="jump-pill">Efficiency</a>
             <a href="#sec-pace" class="jump-pill">Pace &amp; Economy</a>
             <a href="#sec-durability" class="jump-pill">Durability &amp; HRR</a>
             <a href="#sec-bests" class="jump-pill">Bests</a>
@@ -754,7 +754,7 @@
                     <h4>Aerobic Efficiency Factor (EF)</h4>
                     <p>
                         <strong>Formula:</strong> <code>Speed (m/min) &divide; Average HR (bpm)</code><br>
-                        EF reflects stroke volume &mdash; ground covered per heartbeat (GAP-adjusted for elevation). An upward trend confirms aerobic adaptation; toggle <strong>Heat-Adjusted</strong> to strip out summer temperature drag.
+                        EF reflects stroke volume &mdash; ground covered per heartbeat (GAP-adjusted for elevation). An upward trend confirms aerobic adaptation; compare the same calendar months in <strong>Year-over-Year EF</strong> to control for seasonal heat.
                     </p>
                 </div>
 
@@ -842,29 +842,51 @@
             </div>
         </div>
 
-        <!-- Section 2: Cardiovascular Efficiency & Heat -->
+        <!-- Section 2: Cardiovascular Efficiency -->
         <div class="section-header" id="sec-ef">
             <div>
-                <h2 class="section-title">Cardiovascular Efficiency &amp; Heat</h2>
-                <div class="section-subtitle">Macro-level aerobic efficiency normalized for elevation, fatigue, and ambient temperature.</div>
+                <h2 class="section-title">Cardiovascular Efficiency</h2>
+                <div class="section-subtitle">Macro-level aerobic efficiency normalized for elevation and fatigue, with year-over-year seasonal comparison.</div>
             </div>
         </div>
 
-        <div class="chart-card">
-            <div class="chart-header">
-                <div>
-                    <h3 class="chart-title">Cardiovascular Efficiency Factor (EF) Over Time</h3>
-                    <div class="chart-desc" id="efChartDesc">Distance covered per heartbeat (Speed in m/min &divide; HR in bpm, normalized for elevation).</div>
+        <div class="chart-grid-2" style="margin-bottom: 1.5rem;">
+            <div class="chart-card">
+                <div class="chart-header">
+                    <div>
+                        <h3 class="chart-title">Efficiency Factor (EF) Over Time</h3>
+                        <div class="chart-desc" id="efChartDesc">Steady road runs (&ge;5 km, non-trail, non-interval) with Gaussian-smoothed trend.</div>
+                    </div>
+                    <div class="chart-header-controls">
+                        <select id="efFilterSelect" class="select-input" onchange="renderMacroEFChart()" aria-label="EF surface and effort filter" style="min-width: 145px; padding: 0.36rem 0.7rem; font-size: 0.84rem;">
+                            <option value="steady_road" selected>Steady Road</option>
+                            <option value="road">Road Only</option>
+                            <option value="trail">Trail Only</option>
+                            <option value="all">All Runs</option>
+                        </select>
+                        <label class="inline-check" title="Show 42-day Fitness (CTL) as a soft area backdrop on a secondary axis">
+                            <input type="checkbox" id="efCTLBackdropToggle" onchange="renderMacroEFChart()">
+                            <span>42d CTL Backdrop</span>
+                        </label>
+                    </div>
                 </div>
-                <div class="chart-header-controls">
-                    <label class="inline-check" id="heatAdjustLabel" title="Normalize EF to a 15°C (59°F) baseline using your personal EF-vs-temperature regression">
-                        <input type="checkbox" id="heatAdjustToggle" onchange="renderMacroEFChart()">
-                        <span>Heat-Adjusted (15&deg;C)</span>
-                    </label>
+                <div class="chart-container" id="efChartWrap">
+                    <canvas id="efChart"></canvas>
                 </div>
+                <div class="empty-chart-msg" id="efEmpty">No qualifying activities found for this filter. Try switching to All Runs or Trail Only above.</div>
             </div>
-            <div class="chart-container">
-                <canvas id="efChart"></canvas>
+
+            <div class="chart-card">
+                <div class="chart-header">
+                    <div>
+                        <h3 class="chart-title">Year-over-Year Aerobic Efficiency (EF)</h3>
+                        <div class="chart-desc" id="yoyEFDesc">Smoothed steady-road EF curves on a shared Jan&ndash;Dec calendar to control for seasonal heat.</div>
+                    </div>
+                </div>
+                <div class="chart-container" id="yoyEFChartWrap">
+                    <canvas id="yoyEFChart"></canvas>
+                </div>
+                <div class="empty-chart-msg" id="yoyEFEmpty">Not enough steady-road running data across seasons to plot year-over-year EF yet.</div>
             </div>
         </div>
 
@@ -1084,6 +1106,7 @@
         let selectedSegment = null;
         let segmentChartInstance = null;
         let efChartInstance = null;
+        let yoyEFChartInstance = null;
         let decouplingChartInstance = null;
         let trainingLoadChartInstance = null;
         let yoyCTLChartInstance = null;
@@ -1145,11 +1168,11 @@
                 }
 
                 initSegmentSelector();
-                updateHeatModelUI();
                 initRefHRSelector();
                 renderTrainingLoadChart();
                 renderYoYCTLChart();
                 renderMacroEFChart();
+                renderYoYEFChart();
                 renderFixedHRChart();
                 renderEconomyChart();
                 renderDecouplingChart();
@@ -1169,6 +1192,7 @@
         function onToggleFatigue() {
             renderSelectedSegment();
             renderMacroEFChart();
+            renderYoYEFChart();
         }
 
         function initSegmentSelector() {
@@ -1574,6 +1598,96 @@
             return { points, trend, timestamps: valid.map(v => v.ts) };
         }
 
+        // Builds scatter points and a Gaussian kernel-smoothed trend curve over
+        // calendar time, breaking the line across inactivity gaps > maxGapDays.
+        function buildGaussianSmoothedSeries(items, getVal, sigmaDays = 18, maxGapDays = 35) {
+            const valid = [];
+            for (const item of items) {
+                const ts = parseDateTs(item.date);
+                const val = getVal(item);
+                if (!isNaN(ts) && val !== null && val !== undefined && !isNaN(val)) {
+                    valid.push({ ts, val, item });
+                }
+            }
+            valid.sort((a, b) => a.ts - b.ts);
+
+            const sigmaMs = sigmaDays * DAY_MS;
+            const twoSigmaSq = 2 * sigmaMs * sigmaMs;
+            const maxWindowMs = 3 * sigmaMs;
+            const maxGapMs = maxGapDays * DAY_MS;
+            const points = [];
+            const trend = [];
+
+            for (let i = 0; i < valid.length; i++) {
+                const cur = valid[i];
+                let wSum = 0;
+                let vSum = 0;
+                for (let j = i; j >= 0; j--) {
+                    const dt = cur.ts - valid[j].ts;
+                    if (dt > maxWindowMs) break;
+                    const w = Math.exp(-(dt * dt) / twoSigmaSq);
+                    wSum += w;
+                    vSum += w * valid[j].val;
+                }
+                for (let j = i + 1; j < valid.length; j++) {
+                    const dt = valid[j].ts - cur.ts;
+                    if (dt > maxWindowMs) break;
+                    const w = Math.exp(-(dt * dt) / twoSigmaSq);
+                    wSum += w;
+                    vSum += w * valid[j].val;
+                }
+                const smooth = wSum > 0 ? Math.round((vSum / wSum) * 1000) / 1000 : cur.val;
+
+                if (i > 0 && cur.ts - valid[i - 1].ts > maxGapMs) {
+                    const midTs = Math.round((valid[i - 1].ts + cur.ts) / 2);
+                    trend.push({ x: midTs, y: null });
+                }
+
+                points.push({ x: cur.ts, y: cur.val, item: cur.item });
+                trend.push({ x: cur.ts, y: smooth, item: cur.item });
+            }
+
+            return { points, trend, timestamps: valid.map(v => v.ts) };
+        }
+
+        function computePercentile(sortedVals, p) {
+            if (!sortedVals.length) return NaN;
+            if (sortedVals.length === 1) return sortedVals[0];
+            const idx = (sortedVals.length - 1) * p;
+            const lo = Math.floor(idx);
+            const hi = Math.ceil(idx);
+            if (lo === hi) return sortedVals[lo];
+            return sortedVals[lo] + (sortedVals[hi] - sortedVals[lo]) * (idx - lo);
+        }
+
+        function computeTightYBounds(pointVals, trendVals, minPad = 0.03) {
+            const pts = pointVals.filter(v => v !== null && v !== undefined && !isNaN(v)).sort((a, b) => a - b);
+            const tr = (trendVals || []).filter(v => v !== null && v !== undefined && !isNaN(v));
+            if (pts.length === 0 && tr.length === 0) return {};
+
+            let lo, hi;
+            if (pts.length >= 10) {
+                lo = computePercentile(pts, 0.02);
+                hi = computePercentile(pts, 0.98);
+            } else if (pts.length > 0) {
+                lo = pts[0];
+                hi = pts[pts.length - 1];
+            } else {
+                lo = Math.min(...tr);
+                hi = Math.max(...tr);
+            }
+            if (tr.length > 0) {
+                lo = Math.min(lo, Math.min(...tr));
+                hi = Math.max(hi, Math.max(...tr));
+            }
+            const span = Math.max(0.05, hi - lo);
+            const pad = Math.max(minPad, span * 0.12);
+            return {
+                min: Math.floor((lo - pad) * 50) / 50,
+                max: Math.ceil((hi + pad) * 50) / 50
+            };
+        }
+
         function formatPaceMinVal(minVal) {
             if (!minVal || minVal <= 0 || isNaN(minVal)) return '-';
             let mins = Math.floor(minVal);
@@ -1582,23 +1696,19 @@
             return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
         }
 
-        function updateHeatModelUI() {
-            const toggle = document.getElementById('heatAdjustToggle');
-            const label = document.getElementById('heatAdjustLabel');
-            const desc = document.getElementById('efChartDesc');
-            const tm = progressData && progressData.temp_model;
-
-            if (tm && tm.enabled) {
-                toggle.disabled = false;
-                label.classList.remove('disabled');
-                const sign = tm.penalty_pct_10c > 0 ? '+' : '';
-                desc.textContent = `Distance covered per heartbeat (normalized for elevation). Personal heat curve: ${sign}${tm.penalty_pct_10c}% EF per +10°C (baseline ${tm.baseline_temp_c}°C, n=${tm.sample_count}).`;
-            } else {
-                toggle.checked = false;
-                toggle.disabled = true;
-                label.classList.add('disabled');
-                desc.textContent = 'Distance covered per heartbeat (Speed in m/min ÷ HR in bpm, normalized for elevation). Need ≥15 activities with temperature across ≥8°C spread for heat adjustment.';
-            }
+        function filterRunsForEF(runs, mode) {
+            if (!runs || !runs.length) return [];
+            if (mode === 'all') return runs;
+            if (mode === 'trail') return runs.filter(r => isTrailRun(r));
+            if (mode === 'road') return runs.filter(r => !isTrailRun(r));
+            // steady_road: non-trail, >= 5 km, non-interval
+            return runs.filter(r => {
+                if (isTrailRun(r)) return false;
+                if (r.is_interval) return false;
+                const distM = r.distance_m || 0;
+                if (distM > 0 && distM < 5000) return false;
+                return true;
+            });
         }
 
         function initRefHRSelector() {
@@ -1622,9 +1732,26 @@
         function renderMacroEFChart() {
             if (!progressData || !progressData.runs) return;
 
-            const ctx = document.getElementById('efChart').getContext('2d');
-            const runs = progressData.runs;
-            if (runs.length === 0) {
+            const filterMode = document.getElementById('efFilterSelect').value;
+            const showCTL = document.getElementById('efCTLBackdropToggle').checked;
+            const adjusted = isFatigueAdjusted();
+            const filteredRuns = filterRunsForEF(progressData.runs, filterMode);
+
+            const wrap = document.getElementById('efChartWrap');
+            const empty = document.getElementById('efEmpty');
+            const desc = document.getElementById('efChartDesc');
+
+            const filterLabels = {
+                steady_road: 'Steady road runs (≥5 km, non-trail, non-interval)',
+                road: 'All road runs',
+                trail: 'Trail runs only',
+                all: 'All runs'
+            };
+            desc.textContent = `${filterLabels[filterMode] || 'Runs'} • Gaussian smoothed trend (n=${filteredRuns.length}).`;
+
+            if (filteredRuns.length === 0) {
+                wrap.style.display = 'none';
+                empty.style.display = 'block';
                 if (efChartInstance) {
                     efChartInstance.destroy();
                     efChartInstance = null;
@@ -1632,88 +1759,85 @@
                 return;
             }
 
-            const adjusted = isFatigueAdjusted();
-            const heatAdj = document.getElementById('heatAdjustToggle').checked && progressData.temp_model && progressData.temp_model.enabled;
+            wrap.style.display = 'block';
+            empty.style.display = 'none';
 
-            const rawSeries = buildTimeWindowSeries(runs, r => r.ef, 21, 30);
-            const adjSeries = buildTimeWindowSeries(runs, r => r.adjusted_ef || r.ef, 21, 30);
-            const datasets = [];
+            const series = buildGaussianSmoothedSeries(
+                filteredRuns,
+                r => adjusted ? (r.adjusted_ef || r.ef) : r.ef,
+                18,
+                35
+            );
 
-            if (adjusted) {
-                datasets.push({
-                    type: 'line',
-                    showLine: false,
-                    label: 'Fatigue-Adjusted Activity EF',
-                    data: adjSeries.points,
-                    backgroundColor: 'rgba(37, 99, 235, 0.75)',
-                    borderColor: '#2563eb',
-                    pointRadius: 4,
-                    pointHoverRadius: 6
-                });
-                datasets.push({
-                    type: 'line',
-                    showLine: false,
-                    label: 'Raw Activity EF',
-                    data: rawSeries.points,
-                    backgroundColor: 'rgba(148, 163, 184, 0.45)',
-                    borderColor: '#94a3b8',
-                    pointRadius: 3,
-                    pointHoverRadius: 5
-                });
-                datasets.push({
+            const yBounds = computeTightYBounds(
+                series.points.map(p => p.y),
+                series.trend.map(p => p.y),
+                0.03
+            );
+
+            const datasets = [
+                {
                     type: 'line',
                     showLine: true,
                     spanGaps: false,
-                    label: '21-Day Smoothed Trend (Adjusted)',
-                    data: adjSeries.trend,
-                    borderColor: '#2563eb',
+                    label: adjusted ? 'Smoothed Trend (Fatigue-Adj EF)' : 'Smoothed Trend (Raw EF)',
+                    data: series.trend,
+                    borderColor: '#047857',
                     backgroundColor: 'transparent',
-                    borderWidth: 2.5,
-                    tension: 0.25,
-                    pointRadius: 0
-                });
-            } else {
-                datasets.push({
+                    borderWidth: 2.8,
+                    tension: 0.3,
+                    pointRadius: 0,
+                    order: 1,
+                    yAxisID: 'y'
+                },
+                {
                     type: 'line',
                     showLine: false,
-                    label: 'Activity EF (Speed / HR)',
-                    data: rawSeries.points,
-                    backgroundColor: 'rgba(247, 37, 133, 0.65)',
-                    borderColor: '#f72585',
-                    pointRadius: 4,
-                    pointHoverRadius: 6
-                });
+                    label: adjusted ? 'Fatigue-Adjusted EF' : 'Raw EF',
+                    data: series.points,
+                    backgroundColor: 'rgba(16, 185, 129, 0.36)',
+                    borderColor: 'rgba(16, 185, 129, 0.55)',
+                    borderWidth: 1,
+                    pointRadius: 3.2,
+                    pointHoverRadius: 5.5,
+                    order: 2,
+                    yAxisID: 'y'
+                }
+            ];
+
+            const loadPts = (progressData && progressData.training_load) || [];
+            const hasCTLBackdrop = showCTL && loadPts.length > 0;
+            if (hasCTLBackdrop) {
+                const ctlData = [];
+                for (const p of loadPts) {
+                    const ts = parseDateTs(p.date);
+                    if (!isNaN(ts)) {
+                        ctlData.push({ x: ts, y: p.ctl, dateStr: p.date });
+                    }
+                }
                 datasets.push({
                     type: 'line',
-                    showLine: true,
-                    spanGaps: false,
-                    label: '21-Day Smoothed Trend',
-                    data: rawSeries.trend,
-                    borderColor: '#00b4d8',
-                    backgroundColor: 'transparent',
-                    borderWidth: 2.5,
+                    label: '42-Day Fitness (CTL)',
+                    data: ctlData,
+                    borderColor: 'rgba(59, 130, 246, 0.38)',
+                    borderWidth: 1.2,
+                    backgroundColor: function(context) {
+                        const { ctx: c, chartArea } = context.chart;
+                        if (!chartArea) return 'rgba(59, 130, 246, 0.12)';
+                        const grad = c.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+                        grad.addColorStop(0, 'rgba(59, 130, 246, 0.22)');
+                        grad.addColorStop(1, 'rgba(59, 130, 246, 0.02)');
+                        return grad;
+                    },
+                    fill: true,
+                    pointRadius: 0,
                     tension: 0.25,
-                    pointRadius: 0
+                    order: 3,
+                    yAxisID: 'y1'
                 });
             }
 
-            if (heatAdj) {
-                const tempSeries = buildTimeWindowSeries(runs, r => (r.has_temp && r.temp_adjusted_ef > 0) ? r.temp_adjusted_ef : null, 21, 30);
-                datasets.push({
-                    type: 'line',
-                    showLine: true,
-                    spanGaps: false,
-                    label: '21-Day Heat-Adjusted Trend (15°C)',
-                    data: tempSeries.trend,
-                    borderColor: '#d97706',
-                    backgroundColor: 'transparent',
-                    borderWidth: 2.5,
-                    borderDash: [6, 3],
-                    tension: 0.25,
-                    pointRadius: 0
-                });
-            }
-
+            const ctx = document.getElementById('efChart').getContext('2d');
             if (efChartInstance) efChartInstance.destroy();
             efChartInstance = new Chart(ctx, {
                 type: 'line',
@@ -1735,32 +1859,163 @@
                             cornerRadius: 8,
                             callbacks: {
                                 title: formatTooltipDate,
+                                label: function(context) {
+                                    const val = context.parsed.y;
+                                    if (val == null) return null;
+                                    if (context.dataset.yAxisID === 'y1') {
+                                        return ` ${context.dataset.label}: ${val.toFixed(1)}`;
+                                    }
+                                    return ` ${context.dataset.label}: ${val.toFixed(3)}`;
+                                },
                                 afterBody: function(items) {
-                                    const run = items[0].raw && items[0].raw.item;
+                                    const hit = items.find(it => it.raw && it.raw.item);
+                                    const run = hit && hit.raw.item;
                                     if (!run) return [];
                                     const lines = [
                                         `Activity: ${run.name}`,
-                                        `Pace: ${run.avg_pace} (Adj: ${run.adjusted_pace || run.avg_pace})`,
+                                        `Dist: ${run.distance} ${progressData.unit || 'km'} • Pace: ${run.avg_pace}`,
                                         `Avg HR: ${run.avg_hr} bpm`,
                                         `Prior 7-Day Load: ${run.prior_7days_dist_fmt} (${run.prior_7days_count} runs) [${run.pre_run_fatigue_pct >= 0 ? '+' : ''}${run.pre_run_fatigue_pct}%]`
                                     ];
-                                    if (run.has_temp) {
-                                        const tempLine = run.temp_adjusted_ef > 0
-                                            ? `Temp: ${run.temp_c}°C (15°C-Adj EF: ${run.temp_adjusted_ef.toFixed(3)})`
-                                            : `Temp: ${run.temp_c}°C`;
-                                        lines.push(tempLine);
-                                    }
                                     return lines;
                                 }
                             }
                         }
                     },
                     scales: {
-                        x: buildTimeXAxisConfig(rawSeries.timestamps),
+                        x: buildTimeXAxisConfig(series.timestamps),
                         y: {
+                            min: yBounds.min,
+                            max: yBounds.max,
                             ticks: { color: '#64748b' },
                             grid: { color: '#f1f5f9' },
                             title: { display: true, text: 'Efficiency Factor (Speed / HR)', color: '#475569', font: { weight: 600 } }
+                        },
+                        y1: {
+                            display: hasCTLBackdrop,
+                            position: 'right',
+                            beginAtZero: true,
+                            ticks: { color: '#3b82f6' },
+                            grid: { drawOnChartArea: false },
+                            title: { display: true, text: 'Fitness (42d CTL)', color: '#3b82f6', font: { weight: 600 } }
+                        }
+                    }
+                }
+            });
+        }
+
+        function renderYoYEFChart() {
+            const yoy = (progressData && progressData.yoy_ef) || {};
+            const years = Object.keys(yoy)
+                .map(y => parseInt(y, 10))
+                .filter(y => !isNaN(y) && yoy[y] && yoy[y].length > 1)
+                .sort((a, b) => a - b);
+
+            const wrap = document.getElementById('yoyEFChartWrap');
+            const empty = document.getElementById('yoyEFEmpty');
+
+            if (years.length === 0) {
+                wrap.style.display = 'none';
+                empty.style.display = 'block';
+                if (yoyEFChartInstance) {
+                    yoyEFChartInstance.destroy();
+                    yoyEFChartInstance = null;
+                }
+                return;
+            }
+
+            wrap.style.display = 'block';
+            empty.style.display = 'none';
+
+            const adjusted = isFatigueAdjusted();
+            const palette = ['#94a3b8', '#64748b', '#0ea5e9', '#10b981', '#d97706', '#047857'];
+            const selectedYr = parseInt(currentYear, 10);
+            const allVals = [];
+
+            const datasets = years.map((yr, idx) => {
+                const isLatest = idx === years.length - 1;
+                const isSelected = !isNaN(selectedYr) && selectedYr > 0 && yr === selectedYr;
+                const color = isSelected
+                    ? '#047857'
+                    : palette[Math.min(palette.length - 1, palette.length - years.length + idx)];
+
+                const pts = [];
+                const rawArr = yoy[yr];
+                for (let i = 0; i < rawArr.length; i++) {
+                    const p = rawArr[i];
+                    if (i > 0 && (p.day - rawArr[i - 1].day) > 35) {
+                        pts.push({ x: Math.round((rawArr[i - 1].day + p.day) / 2), y: null });
+                    }
+                    const yVal = adjusted ? (p.adjusted_ef || p.ef) : p.ef;
+                    allVals.push(yVal);
+                    pts.push({ x: p.day, y: yVal, dateStr: p.date });
+                }
+
+                return {
+                    label: String(yr),
+                    data: pts,
+                    spanGaps: false,
+                    borderColor: color,
+                    backgroundColor: 'transparent',
+                    borderWidth: (isSelected || (isLatest && (!selectedYr || selectedYr === 0))) ? 2.8 : 1.7,
+                    pointRadius: 0,
+                    tension: 0.3
+                };
+            });
+
+            const yBounds = computeTightYBounds(allVals, allVals, 0.03);
+            const monthStarts = [1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
+            const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+            const ctx = document.getElementById('yoyEFChart').getContext('2d');
+            if (yoyEFChartInstance) yoyEFChartInstance.destroy();
+            yoyEFChartInstance = new Chart(ctx, {
+                type: 'line',
+                data: { datasets },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    animation: false,
+                    interaction: { mode: 'nearest', axis: 'x', intersect: false },
+                    plugins: {
+                        legend: { labels: { color: '#334155', font: { weight: 600 } } },
+                        tooltip: {
+                            backgroundColor: '#0f172a',
+                            titleColor: '#f8fafc',
+                            bodyColor: '#e2e8f0',
+                            padding: 10,
+                            cornerRadius: 8,
+                            callbacks: {
+                                title: items => {
+                                    const doy = Math.round(items[0].parsed.x);
+                                    const refDate = new Date(2024, 0, doy);
+                                    return refDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+                                },
+                                label: ctx => ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(3)} EF`
+                            }
+                        }
+                    },
+                    scales: {
+                        x: {
+                            type: 'linear',
+                            min: 1,
+                            max: 366,
+                            ticks: {
+                                color: '#64748b',
+                                stepSize: 30,
+                                callback: val => {
+                                    const idx = monthStarts.findIndex(m => Math.abs(m - val) <= 15);
+                                    return idx >= 0 ? monthNames[idx] : '';
+                                }
+                            },
+                            grid: { display: false }
+                        },
+                        y: {
+                            min: yBounds.min,
+                            max: yBounds.max,
+                            ticks: { color: '#64748b' },
+                            grid: { color: '#f1f5f9' },
+                            title: { display: true, text: adjusted ? 'Smoothed Fatigue-Adj EF' : 'Smoothed Raw EF', color: '#475569', font: { weight: 600 } }
                         }
                     }
                 }
@@ -1995,7 +2250,7 @@
         }
 
         function isTrailRun(run) {
-            return (run && run.sport_type || '').toLowerCase() === 'trailrun';
+            return Boolean(run && (run.is_trail || (run.sport_type || '').toLowerCase() === 'trailrun'));
         }
 
         function renderFixedHRChart() {
@@ -2010,10 +2265,10 @@
             const trailRuns = runs.filter(r => isTrailRun(r));
 
             const roadSeries = (surfaceMode === 'split' || surfaceMode === 'road')
-                ? buildTimeWindowSeries(roadRuns, getPace, 21, 30)
+                ? buildGaussianSmoothedSeries(roadRuns, getPace, 18, 35)
                 : { points: [], trend: [], timestamps: [] };
             const trailSeries = (surfaceMode === 'split' || surfaceMode === 'trail')
-                ? buildTimeWindowSeries(trailRuns, getPace, 21, 30)
+                ? buildGaussianSmoothedSeries(trailRuns, getPace, 18, 35)
                 : { points: [], trend: [], timestamps: [] };
 
             const allTimestamps = roadSeries.timestamps.concat(trailSeries.timestamps);
@@ -2036,45 +2291,51 @@
             const datasets = [];
             if (roadSeries.points.length > 0) {
                 datasets.push({
+                    label: 'Road Trend',
+                    spanGaps: false,
+                    data: roadSeries.trend,
+                    borderColor: '#1d4ed8',
+                    backgroundColor: 'transparent',
+                    borderWidth: 2.8,
+                    tension: 0.3,
+                    pointRadius: 0,
+                    order: 1
+                });
+                datasets.push({
                     label: `Road (${refHR} bpm)`,
                     showLine: false,
                     data: roadSeries.points,
-                    backgroundColor: 'rgba(37, 99, 235, 0.55)',
-                    borderColor: '#2563eb',
-                    pointRadius: 4,
-                    pointHoverRadius: 6
-                });
-                datasets.push({
-                    label: 'Road 21-Day Trend',
-                    spanGaps: false,
-                    data: roadSeries.trend,
-                    borderColor: '#2563eb',
-                    backgroundColor: 'transparent',
-                    borderWidth: 2.5,
-                    tension: 0.25,
-                    pointRadius: 0
+                    backgroundColor: 'rgba(59, 130, 246, 0.32)',
+                    borderColor: 'rgba(37, 99, 235, 0.48)',
+                    borderWidth: 1,
+                    pointRadius: 3.2,
+                    pointHoverRadius: 5.5,
+                    order: 2
                 });
             }
             if (trailSeries.points.length > 0) {
                 datasets.push({
+                    label: 'Trail Trend',
+                    spanGaps: false,
+                    data: trailSeries.trend,
+                    borderColor: '#047857',
+                    backgroundColor: 'transparent',
+                    borderWidth: 2.8,
+                    borderDash: [5, 3],
+                    tension: 0.3,
+                    pointRadius: 0,
+                    order: 1
+                });
+                datasets.push({
                     label: `Trail (${refHR} bpm)`,
                     showLine: false,
                     data: trailSeries.points,
-                    backgroundColor: 'rgba(22, 163, 74, 0.55)',
-                    borderColor: '#16a34a',
-                    pointRadius: 4,
-                    pointHoverRadius: 6
-                });
-                datasets.push({
-                    label: 'Trail 21-Day Trend',
-                    spanGaps: false,
-                    data: trailSeries.trend,
-                    borderColor: '#16a34a',
-                    backgroundColor: 'transparent',
-                    borderWidth: 2.5,
-                    borderDash: [5, 3],
-                    tension: 0.25,
-                    pointRadius: 0
+                    backgroundColor: 'rgba(16, 185, 129, 0.32)',
+                    borderColor: 'rgba(5, 150, 105, 0.48)',
+                    borderWidth: 1,
+                    pointRadius: 3.2,
+                    pointHoverRadius: 5.5,
+                    order: 2
                 });
             }
 
@@ -2235,7 +2496,7 @@
 
         function renderDurabilityChart() {
             const runs = (progressData && progressData.runs) || [];
-            const series = buildTimeWindowSeries(runs, r => r.has_durability ? r.durability_pct : null, 42, 60);
+            const series = buildGaussianSmoothedSeries(runs, r => r.has_durability ? r.durability_pct : null, 28, 60);
             const wrap = document.getElementById('durabilityChartWrap');
             const empty = document.getElementById('durabilityEmpty');
 
@@ -2252,7 +2513,12 @@
             wrap.style.display = 'block';
             empty.style.display = 'none';
 
-            const ptColors = series.points.map(p => p.y >= 95 ? '#16a34a' : (p.y >= 90 ? '#d97706' : '#e11d48'));
+            const ptFills = series.points.map(p =>
+                p.y >= 95 ? 'rgba(16, 185, 129, 0.36)' : (p.y >= 90 ? 'rgba(245, 158, 11, 0.36)' : 'rgba(239, 68, 68, 0.36)')
+            );
+            const ptBorders = series.points.map(p =>
+                p.y >= 95 ? 'rgba(5, 150, 105, 0.55)' : (p.y >= 90 ? 'rgba(217, 119, 6, 0.55)' : 'rgba(220, 38, 38, 0.55)')
+            );
 
             const ctx = document.getElementById('durabilityChart').getContext('2d');
             if (durabilityChartInstance) durabilityChartInstance.destroy();
@@ -2261,23 +2527,26 @@
                 data: {
                     datasets: [
                         {
+                            label: 'Smoothed Trend',
+                            spanGaps: false,
+                            data: series.trend,
+                            borderColor: '#0369a1',
+                            backgroundColor: 'transparent',
+                            borderWidth: 2.8,
+                            tension: 0.3,
+                            pointRadius: 0,
+                            order: 1
+                        },
+                        {
                             label: 'Late-Run EF Retention (%)',
                             showLine: false,
                             data: series.points,
-                            backgroundColor: ptColors,
-                            borderColor: ptColors,
-                            pointRadius: 5,
-                            pointHoverRadius: 7
-                        },
-                        {
-                            label: '42-Day Trend',
-                            spanGaps: false,
-                            data: series.trend,
-                            borderColor: '#0ea5e9',
-                            backgroundColor: 'transparent',
-                            borderWidth: 2.5,
-                            tension: 0.25,
-                            pointRadius: 0
+                            backgroundColor: ptFills,
+                            borderColor: ptBorders,
+                            borderWidth: 1,
+                            pointRadius: 3.2,
+                            pointHoverRadius: 5.5,
+                            order: 2
                         }
                     ]
                 },
@@ -2320,7 +2589,7 @@
 
         function renderHRRChart() {
             const runs = (progressData && progressData.runs) || [];
-            const series = buildTimeWindowSeries(runs, r => r.has_hrr60 ? r.hrr60 : null, 21, 30);
+            const series = buildGaussianSmoothedSeries(runs, r => r.has_hrr60 ? r.hrr60 : null, 18, 35);
             const wrap = document.getElementById('hrrChartWrap');
             const empty = document.getElementById('hrrEmpty');
 
@@ -2344,23 +2613,26 @@
                 data: {
                     datasets: [
                         {
+                            label: 'Smoothed Trend',
+                            spanGaps: false,
+                            data: series.trend,
+                            borderColor: '#be123c',
+                            backgroundColor: 'transparent',
+                            borderWidth: 2.8,
+                            tension: 0.3,
+                            pointRadius: 0,
+                            order: 1
+                        },
+                        {
                             label: '60s HR Drop (bpm)',
                             showLine: false,
                             data: series.points,
-                            backgroundColor: 'rgba(225, 29, 72, 0.5)',
-                            borderColor: '#e11d48',
-                            pointRadius: 4,
-                            pointHoverRadius: 6
-                        },
-                        {
-                            label: '21-Day Trend',
-                            spanGaps: false,
-                            data: series.trend,
-                            borderColor: '#e11d48',
-                            backgroundColor: 'transparent',
-                            borderWidth: 2.5,
-                            tension: 0.25,
-                            pointRadius: 0
+                            backgroundColor: 'rgba(244, 63, 94, 0.32)',
+                            borderColor: 'rgba(225, 29, 72, 0.48)',
+                            borderWidth: 1,
+                            pointRadius: 3.2,
+                            pointHoverRadius: 5.5,
+                            order: 2
                         }
                     ]
                 },

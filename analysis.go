@@ -126,6 +126,7 @@ type ActivityDetail struct {
 	Calories             float64               `json:"calories"`
 	AverageTemp          float64               `json:"average_temp"`
 	DeviceName           string                `json:"device_name"`
+	WorkoutType          *int                  `json:"workout_type,omitempty"`
 	GearID               string                `json:"gear_id"`
 	Gear                 *GearInfo             `json:"gear"`
 	Map                  MapInfo               `json:"map"`
@@ -311,12 +312,90 @@ func IsTrailRun(act *ActivityDetail) bool {
 		return true
 	}
 	if act.Type == "Run" && act.Distance > 0 {
-		vertRatio := (act.TotalElevationGain / act.Distance) * 1000.0 // meters per km
+		vertRatio := (act.TotalElevationGain / act.Distance) * 1000.0 // m/km
 		if vertRatio >= 25.0 {
 			return true
 		}
 	}
 	return false
+}
+
+// IsIntervalWorkout returns true if an activity appears to be an interval or
+// track speedwork session based on Strava workout_type, title, or lap speed
+// variability.
+func IsIntervalWorkout(act *ActivityDetail) bool {
+	if act == nil {
+		return false
+	}
+	// Strava workout_type == 3 denotes a Run Workout (intervals/speedwork).
+	if act.WorkoutType != nil && *act.WorkoutType == 3 {
+		return true
+	}
+	nameLower := strings.ToLower(act.Name)
+	substrings := []string{
+		"interval", "fartlek", "speedwork", "hill sprint", "tabata",
+		"vo2", "200m", "400m", "800m", "1000m", "1200m", "1600m",
+		"x400", "x800", "x1000", "x1k", "repeats", "strides",
+		"ladder", "pyramid",
+	}
+	for _, kw := range substrings {
+		if strings.Contains(nameLower, kw) {
+			return true
+		}
+	}
+	tokens := strings.FieldsFunc(nameLower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "track", "reps", "sprints", "sprint":
+			return true
+		}
+	}
+	// Lap-based heuristic: alternating fast/slow laps (>= 6 qualifying laps
+	// with high speed CV and >= 1.4x spread between fastest and slowest).
+	if len(act.Laps) >= 6 {
+		var speeds []float64
+		for _, lap := range act.Laps {
+			if lap.MovingTime >= 20 && lap.Distance >= 80 {
+				speeds = append(speeds, lap.Distance/float64(lap.MovingTime))
+			}
+		}
+		if len(speeds) >= 6 {
+			mean := averageFloat(speeds)
+			if mean > 0 {
+				var sumSq float64
+				minS, maxS := speeds[0], speeds[0]
+				for _, sp := range speeds {
+					d := sp - mean
+					sumSq += d * d
+					if sp < minS {
+						minS = sp
+					}
+					if sp > maxS {
+						maxS = sp
+					}
+				}
+				std := math.Sqrt(sumSq / float64(len(speeds)))
+				if (std/mean) >= 0.22 && minS > 0 && (maxS/minS) >= 1.4 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsSteadyRoadRun returns true for non-trail runs >= 5 km that are not
+// interval workouts.
+func IsSteadyRoadRun(act *ActivityDetail) bool {
+	if act == nil || !IsRunActivity(act) {
+		return false
+	}
+	if IsTrailRun(act) || act.Distance < 5000.0 || IsIntervalWorkout(act) {
+		return false
+	}
+	return true
 }
 
 // GetSportCategory returns "running", "cycling", "skiing", or "" for an activity.
@@ -381,13 +460,13 @@ type RunStats struct {
 	HasTemp bool
 }
 
-// TempEFModel summarizes the fitted EF-vs-Temperature relationship for heat normalization.
-type TempEFModel struct {
-	Enabled       bool    `json:"enabled"`
-	BaselineTempC float64 `json:"baseline_temp_c"`
-	SlopePer10C   float64 `json:"slope_per_10c"`     // EF delta per +10°C
-	PenaltyPct10C float64 `json:"penalty_pct_10c"`   // % EF change per +10°C (typically negative)
-	SampleCount   int     `json:"sample_count"`
+// YoYEFPoint represents a smoothed aerobic efficiency point on a shared
+// day-of-year (1..366) calendar axis.
+type YoYEFPoint struct {
+	DayOfYear  int     `json:"day"`
+	Date       string  `json:"date"`
+	EF         float64 `json:"ef"`
+	AdjustedEF float64 `json:"adjusted_ef"`
 }
 
 // TrainingLoadPoint represents a single day on the CTL / ATL / TSB curve.
@@ -753,77 +832,121 @@ func calculateRunStats(act *ActivityDetail) *RunStats {
 	return stats
 }
 
-// ComputeTempAdjustedEF fits an OLS linear regression of EF vs TempC across runs with temperature data
-// and returns a map of activity ID -> heat-normalized EF (normalized to 15°C) plus model metadata.
-func ComputeTempAdjustedEF(runs []*RunStats) (map[int64]float64, TempEFModel) {
-	const baselineC = 15.0
-	model := TempEFModel{BaselineTempC: baselineC}
-	adjusted := make(map[int64]float64)
+// ComputeYoYEF builds per-year Gaussian-smoothed aerobic efficiency curves on
+// a shared Jan-Dec day-of-year axis. When steadyRoadOnly is true, only steady
+// road runs (>= 5 km, non-trail, non-interval) are included.
+func ComputeYoYEF(runs []*RunStats, steadyRoadOnly bool) map[int][]YoYEFPoint {
+	type sample struct {
+		doy   int
+		date  string
+		ef    float64
+		adjEF float64
+	}
 
-	var xs, ys []float64
-	minT, maxT := math.MaxFloat64, -math.MaxFloat64
+	byYear := make(map[int][]sample)
 	for _, r := range runs {
-		if r == nil || r.Activity == nil || !r.HasTemp || r.EF <= 0 {
+		if r == nil || r.Activity == nil || r.EF <= 0 {
 			continue
 		}
-		xs = append(xs, r.TempC)
-		ys = append(ys, r.EF)
-		if r.TempC < minT {
-			minT = r.TempC
-		}
-		if r.TempC > maxT {
-			maxT = r.TempC
-		}
-	}
-
-	n := len(xs)
-	model.SampleCount = n
-	if n < 15 || (maxT-minT) < 8.0 {
-		return adjusted, model
-	}
-
-	var sumX, sumY float64
-	for i := 0; i < n; i++ {
-		sumX += xs[i]
-		sumY += ys[i]
-	}
-	meanX := sumX / float64(n)
-	meanY := sumY / float64(n)
-
-	var num, den float64
-	for i := 0; i < n; i++ {
-		dx := xs[i] - meanX
-		num += dx * (ys[i] - meanY)
-		den += dx * dx
-	}
-	if den <= 0 || meanY <= 0 {
-		return adjusted, model
-	}
-
-	slope := num / den
-	// Clamp slope to physiologically plausible heat penalty (<= 0, >= -0.05 EF per °C)
-	if slope > 0 {
-		slope = 0
-	}
-	if slope < -0.05 {
-		slope = -0.05
-	}
-
-	model.Enabled = true
-	model.SlopePer10C = math.Round(slope*10.0*10000.0) / 10000.0
-	model.PenaltyPct10C = math.Round(((slope*10.0)/meanY)*1000.0) / 10.0
-
-	for _, r := range runs {
-		if r == nil || r.Activity == nil || !r.HasTemp || r.EF <= 0 {
+		if steadyRoadOnly && !IsSteadyRoadRun(r.Activity) {
 			continue
 		}
-		normEF := r.EF - slope*(r.TempC-baselineC)
-		if normEF > 0 {
-			adjusted[r.Activity.ID] = normEF
+		loc := r.Activity.LocalStartTime()
+		yr := loc.Year()
+		if yr <= 1970 {
+			continue
 		}
+		adj := r.AdjustedEF
+		if adj <= 0 {
+			adj = r.EF
+		}
+		byYear[yr] = append(byYear[yr], sample{
+			doy:   loc.YearDay(),
+			date:  loc.Format("2006-01-02"),
+			ef:    r.EF,
+			adjEF: adj,
+		})
 	}
 
-	return adjusted, model
+	const sigmaDays = 18.0
+	const twoSigmaSq = 2.0 * sigmaDays * sigmaDays
+	const maxWindowDays = 54.0 // 3 * sigma
+	const maxNearestDays = 21  // omit grid days far from any recorded run
+
+	out := make(map[int][]YoYEFPoint)
+	for yr, pts := range byYear {
+		if len(pts) < 2 {
+			continue
+		}
+		sort.Slice(pts, func(i, j int) bool {
+			return pts[i].doy < pts[j].doy
+		})
+		firstDOY := pts[0].doy
+		lastDOY := pts[len(pts)-1].doy
+
+		var curve []YoYEFPoint
+		for d := firstDOY; d <= lastDOY; d += 5 {
+			if d > lastDOY {
+				d = lastDOY
+			}
+			var wSum, efSum, adjSum float64
+			minDist := 999
+			for _, p := range pts {
+				diff := p.doy - d
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff < minDist {
+					minDist = diff
+				}
+				if float64(diff) > maxWindowDays {
+					continue
+				}
+				w := math.Exp(-float64(diff*diff) / twoSigmaSq)
+				wSum += w
+				efSum += w * p.ef
+				adjSum += w * p.adjEF
+			}
+			if minDist <= maxNearestDays && wSum > 0 {
+				refDate := time.Date(yr, 1, 1, 0, 0, 0, 0, time.UTC).
+					AddDate(0, 0, d-1).Format("2006-01-02")
+				curve = append(curve, YoYEFPoint{
+					DayOfYear:  d,
+					Date:       refDate,
+					EF:         math.Round((efSum/wSum)*1000) / 1000,
+					AdjustedEF: math.Round((adjSum/wSum)*1000) / 1000,
+				})
+			}
+		}
+		// Ensure exact lastDOY is included if not already the last point.
+		if len(curve) > 0 && curve[len(curve)-1].DayOfYear != lastDOY {
+			var wSum, efSum, adjSum float64
+			for _, p := range pts {
+				diff := float64(p.doy - lastDOY)
+				if math.Abs(diff) > maxWindowDays {
+					continue
+				}
+				w := math.Exp(-(diff * diff) / twoSigmaSq)
+				wSum += w
+				efSum += w * p.ef
+				adjSum += w * p.adjEF
+			}
+			if wSum > 0 {
+				refDate := time.Date(yr, 1, 1, 0, 0, 0, 0, time.UTC).
+					AddDate(0, 0, lastDOY-1).Format("2006-01-02")
+				curve = append(curve, YoYEFPoint{
+					DayOfYear:  lastDOY,
+					Date:       refDate,
+					EF:         math.Round((efSum/wSum)*1000) / 1000,
+					AdjustedEF: math.Round((adjSum/wSum)*1000) / 1000,
+				})
+			}
+		}
+		if len(curve) >= 2 {
+			out[yr] = curve
+		}
+	}
+	return out
 }
 
 // ComputeTrainingLoadSeries computes a daily Banister HR TRIMP + CTL (42d) / ATL (7d) / TSB time series.

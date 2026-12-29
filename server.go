@@ -331,6 +331,9 @@ type ProgressRunJSON struct {
 	DateFmt            string  `json:"date_fmt"`
 	Sport              string  `json:"sport"`
 	SportType          string  `json:"sport_type"`
+	IsTrail            bool    `json:"is_trail"`
+	IsInterval         bool    `json:"is_interval"`
+	DistanceM          float64 `json:"distance_m"`
 	Distance           float64 `json:"distance"`
 	Elevation          float64 `json:"elevation"`
 	MovingTimeFmt      string  `json:"moving_time_fmt"`
@@ -350,7 +353,6 @@ type ProgressRunJSON struct {
 	HasDecoupling      bool            `json:"has_decoupling"`
 	TempC              float64         `json:"temp_c,omitempty"`
 	HasTemp            bool            `json:"has_temp,omitempty"`
-	TempAdjustedEF     float64         `json:"temp_adjusted_ef,omitempty"`
 	MetersPerBeat      float64         `json:"meters_per_beat,omitempty"`
 	StrideLengthM      float64         `json:"stride_length_m,omitempty"`
 	FlatPaceByHR       map[int]float64 `json:"flat_pace_by_hr,omitempty"`
@@ -423,8 +425,8 @@ type ProgressResponse struct {
 	Years           []int                    `json:"years,omitempty"`
 	TrainingLoad    []TrainingLoadPoint      `json:"training_load,omitempty"`
 	YoYCTL          map[int][]YoYCTLPoint    `json:"yoy_ctl,omitempty"`
+	YoYEF           map[int][]YoYEFPoint     `json:"yoy_ef,omitempty"`
 	Bests           []BestRecordJSON         `json:"bests,omitempty"`
-	TempModel       TempEFModel              `json:"temp_model"`
 	DefaultRefHR    int                      `json:"default_ref_hr,omitempty"`
 	AvailableRefHRs []int                    `json:"available_ref_hrs,omitempty"`
 }
@@ -647,14 +649,16 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 	store := GetGlobalStore(daemon.dir)
 	availableYears, _ := store.GetAvailableYears()
 
-	// Fit personal temperature-adjusted EF model across all years for this sport
+	// Collect all runs for this sport across all years for YoY EF curves
 	var sportRuns []*RunStats
 	for _, run := range runs {
 		if run.Activity != nil && MatchesSportFilter(run.Activity, sport) {
 			sportRuns = append(sportRuns, run)
 		}
 	}
-	tempAdjustedMap, tempModel := ComputeTempAdjustedEF(sportRuns)
+	steadyRoadOnly := sport == "running" || sport == "road" ||
+		sport == "all" || sport == "cardio"
+	yoyEF := ComputeYoYEF(sportRuns, steadyRoadOnly)
 
 	formatRun := func(r *RunStats) ProgressRunJSON {
 		dist := r.Activity.Distance * distMult
@@ -706,11 +710,6 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		tempAdjEF := 0.0
-		if v, ok := tempAdjustedMap[r.Activity.ID]; ok {
-			tempAdjEF = math.Round(v*1000) / 1000
-		}
-
 		locTime := r.Activity.LocalStartTime()
 		return ProgressRunJSON{
 			ID:                r.Activity.ID,
@@ -719,6 +718,9 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 			DateFmt:           locTime.Format("Jan 02, 2006"),
 			Sport:             r.Sport,
 			SportType:         r.Activity.SportType,
+			IsTrail:           IsTrailRun(r.Activity),
+			IsInterval:        IsIntervalWorkout(r.Activity),
+			DistanceM:         math.Round(r.Activity.Distance),
 			Distance:          math.Round(dist*10) / 10,
 			Elevation:         math.Round(elev),
 			MovingTimeFmt:     formatDurationShort(r.Activity.MovingTime),
@@ -738,7 +740,6 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 			HasDecoupling:     r.HasDecoupling,
 			TempC:             math.Round(r.TempC*10) / 10,
 			HasTemp:           r.HasTemp,
-			TempAdjustedEF:    tempAdjEF,
 			MetersPerBeat:     math.Round(r.MetersPerBeat*1000) / 1000,
 			StrideLengthM:     math.Round(r.StrideLengthM*100) / 100,
 			FlatPaceByHR:      flatPaceByHR,
@@ -992,8 +993,8 @@ func handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 		Years:           availableYears,
 		TrainingLoad:    trainingLoad,
 		YoYCTL:          yoyCTL,
+		YoYEF:           yoyEF,
 		Bests:           bests,
-		TempModel:       tempModel,
 		DefaultRefHR:    defaultRefHR,
 		AvailableRefHRs: availableRefHRs,
 	}

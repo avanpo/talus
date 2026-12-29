@@ -180,32 +180,129 @@ func TestCalculateRunStats_ExtendedMetrics(t *testing.T) {
 	}
 }
 
-func TestComputeTempAdjustedEF(t *testing.T) {
-	// Synthetic dataset: EF = 1.60 - 0.01 * (TempC - 15) across 20 runs from 5°C to 24°C
-	var runs []*RunStats
-	for i := 0; i < 20; i++ {
-		tempC := 5.0 + float64(i)
-		ef := 1.60 - 0.01*(tempC-15.0)
-		runs = append(runs, &RunStats{
-			Activity: &ActivityDetail{ID: int64(i + 1)},
-			EF:       ef,
-			TempC:    tempC,
-			HasTemp:  true,
-		})
+func TestIsIntervalWorkoutAndSteadyRoad(t *testing.T) {
+	wt3 := 3
+	cases := []struct {
+		name       string
+		act        *ActivityDetail
+		isInterval bool
+		isSteady   bool
+	}{
+		{
+			name: "steady 10k road run",
+			act: &ActivityDetail{
+				Name: "Morning Easy Run", Type: "Run", SportType: "Run",
+				Distance: 10000, TotalElevationGain: 60,
+			},
+			isInterval: false,
+			isSteady:   true,
+		},
+		{
+			name: "short 3k road run excluded from steady road",
+			act: &ActivityDetail{
+				Name: "Shakeout", Type: "Run", SportType: "Run",
+				Distance: 3000, TotalElevationGain: 10,
+			},
+			isInterval: false,
+			isSteady:   false,
+		},
+		{
+			name: "trail run excluded from steady road",
+			act: &ActivityDetail{
+				Name: "Ridge Loop", Type: "Run", SportType: "TrailRun",
+				Distance: 12000, TotalElevationGain: 450,
+			},
+			isInterval: false,
+			isSteady:   false,
+		},
+		{
+			name: "workout_type 3 interval session",
+			act: &ActivityDetail{
+				Name: "Tuesday Session", Type: "Run", SportType: "Run",
+				Distance: 10000, TotalElevationGain: 20, WorkoutType: &wt3,
+			},
+			isInterval: true,
+			isSteady:   false,
+		},
+		{
+			name: "title keyword 800m repeats",
+			act: &ActivityDetail{
+				Name: "6x800m Track Repeats", Type: "Run", SportType: "Run",
+				Distance: 9000, TotalElevationGain: 15,
+			},
+			isInterval: true,
+			isSteady:   false,
+		},
 	}
 
-	adj, model := ComputeTempAdjustedEF(runs)
-	if !model.Enabled {
-		t.Fatalf("expected temp model enabled")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsIntervalWorkout(tc.act); got != tc.isInterval {
+				t.Errorf("IsIntervalWorkout = %v, want %v", got, tc.isInterval)
+			}
+			if got := IsSteadyRoadRun(tc.act); got != tc.isSteady {
+				t.Errorf("IsSteadyRoadRun = %v, want %v", got, tc.isSteady)
+			}
+		})
 	}
-	if math.Abs(model.SlopePer10C-(-0.10)) > 0.005 {
-		t.Errorf("expected SlopePer10C ~ -0.10, got %f", model.SlopePer10C)
+}
+
+func TestComputeYoYEF(t *testing.T) {
+	runs := []*RunStats{
+		{
+			Activity: &ActivityDetail{
+				ID: 1, Name: "Easy Road", Type: "Run", SportType: "Run",
+				StartDate: time.Date(2025, 3, 1, 7, 0, 0, 0, time.UTC),
+				Distance:  10000, TotalElevationGain: 50,
+			},
+			EF: 1.45, AdjustedEF: 1.48,
+		},
+		{
+			Activity: &ActivityDetail{
+				ID: 2, Name: "Easy Road 2", Type: "Run", SportType: "Run",
+				StartDate: time.Date(2025, 3, 15, 7, 0, 0, 0, time.UTC),
+				Distance:  10000, TotalElevationGain: 50,
+			},
+			EF: 1.50, AdjustedEF: 1.54,
+		},
+		{
+			Activity: &ActivityDetail{
+				ID: 3, Name: "Trail Ultra", Type: "Run", SportType: "TrailRun",
+				StartDate: time.Date(2025, 3, 10, 7, 0, 0, 0, time.UTC),
+				Distance:  50000, TotalElevationGain: 2500,
+			},
+			EF: 0.90, AdjustedEF: 0.95,
+		},
+		{
+			Activity: &ActivityDetail{
+				ID: 4, Name: "2026 Easy", Type: "Run", SportType: "Run",
+				StartDate: time.Date(2026, 3, 2, 7, 0, 0, 0, time.UTC),
+				Distance:  10000, TotalElevationGain: 40,
+			},
+			EF: 1.55, AdjustedEF: 1.58,
+		},
+		{
+			Activity: &ActivityDetail{
+				ID: 5, Name: "2026 Easy 2", Type: "Run", SportType: "Run",
+				StartDate: time.Date(2026, 3, 16, 7, 0, 0, 0, time.UTC),
+				Distance:  10000, TotalElevationGain: 40,
+			},
+			EF: 1.60, AdjustedEF: 1.63,
+		},
 	}
-	// Every run normalized to 15°C should recover ~1.60
-	for _, r := range runs {
-		if v := adj[r.Activity.ID]; math.Abs(v-1.60) > 0.01 {
-			t.Errorf("run %d: expected normalized EF ~1.60, got %f", r.Activity.ID, v)
+
+	yoy := ComputeYoYEF(runs, true)
+	if len(yoy[2025]) < 2 || len(yoy[2026]) < 2 {
+		t.Fatalf("expected YoY EF curves for 2025 and 2026, got %+v", yoy)
+	}
+	// Trail ultra (EF 0.90) should be excluded, so 2025 smoothed EF stays >= 1.45
+	for _, pt := range yoy[2025] {
+		if pt.EF < 1.44 || pt.EF > 1.51 {
+			t.Errorf("unexpected 2025 steady-road EF %f (trail run leaked?)", pt.EF)
 		}
+	}
+	if yoy[2026][0].EF <= yoy[2025][0].EF {
+		t.Errorf("expected 2026 EF > 2025 EF, got %f vs %f", yoy[2026][0].EF, yoy[2025][0].EF)
 	}
 }
 
